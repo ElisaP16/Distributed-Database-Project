@@ -2,14 +2,14 @@ const cors = require('cors');
 const express = require('express');
 const app = express();
 const path = require('path');
-const port = 3000;
+const port = process.env.PORT || 3000;
 // const db = require('./config/db');
 const connectionPool = require('./config/connectionPool');
 
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.use(cors({
-  origin: ['http:;//localhost:3000'] //CHANGE THIS TO THE DOMAIN ONCE DEPLOYED
+  origin: true //CHANGE THIS TO THE DOMAIN ONCE DEPLOYED
 }));
 
 app.use(express.json());
