@@ -9,7 +9,7 @@ const connectionPool = require('./config/connectionPool');
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.use(cors({
-  origin: true //CHANGE THIS TO THE DOMAIN ONCE DEPLOYED
+  origin: ['http://localhost:3000'] //CHANGE THIS TO THE DOMAIN ONCE DEPLOYED
 }));
 
 app.use(express.json());
@@ -17,7 +17,9 @@ app.use(express.json());
 //ADD ROUTES BELOW
 
 var node1Routes = require('./routes/node_routes');
+var apiRoutes = require('./routes/api_routes');
 app.use('/api/node1', node1Routes);
+app.use('/api', apiRoutes);
 
 app.post('/api/data', (req, res) => {
   const data = req.body;
@@ -28,7 +30,7 @@ app.post('/api/data', (req, res) => {
 connectionPool.init(); // Initialize the connection pool
 
 app.get("/", (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'testsite.html'));
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
 app.listen(port, () => {
