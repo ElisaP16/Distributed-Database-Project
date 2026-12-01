@@ -17,7 +17,9 @@ app.use(express.json());
 //ADD ROUTES BELOW
 
 var node1Routes = require('./routes/node_routes');
+var apiRoutes = require('./routes/api_routes');
 app.use('/api/node1', node1Routes);
+app.use('/api', apiRoutes);
 app.use('/api/payments', node1Routes);
 
 app.get('/api/status', async (req, res) => {

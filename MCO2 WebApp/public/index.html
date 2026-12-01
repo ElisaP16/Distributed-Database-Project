@@ -8,11 +8,11 @@
 </head>
 <body>
   <main class="container">
-    <!-- Minimal Page Title + Controls (no header bar, no node selector) -->
+    <!-- Minimal Page Title + Controls -->
     <div class="page-head">
       <div>
         <h1>Payments</h1>
-        <p class="page-sub mono" id="recordSummary">Showing first 100 rows</p>
+        <p class="page-sub mono" id="recordSummary">Loading rows...</p>
       </div>
       <div class="head-controls">
         <div class="consistency-pill synced" id="globalConsistencyBadge">
@@ -20,8 +20,8 @@
           <span id="consistencyText">Synced</span>
         </div>
         <div class="mode-toggle" title="Data source">
-          <button id="modeMockBtn" class="mode-btn active" type="button">Mock</button>
-          <button id="modeLiveBtn" class="mode-btn" type="button">Live</button>
+          <button id="modeLiveBtn" class="mode-btn active" type="button">Live</button>
+          <button id="modeMockBtn" class="mode-btn" type="button">Mock</button>
         </div>
       </div>
     </div>
@@ -34,7 +34,7 @@
     </div>
 
     <!-- ============================================================
-         TAB 1: PAYMENTS (LANDING VIEW — FIRST 100 ROWS)
+         TAB 1: PAYMENTS (FIRST 100 ROWS)
     ============================================================ -->
     <section id="tab-payments" class="tab-panel active">
       <div class="panel-card">
@@ -50,9 +50,12 @@
               <option value="1">Staff #1</option>
               <option value="2">Staff #2</option>
             </select>
-
-            <button id="openAddModalBtn" class="btn btn-primary btn-sm" type="button">+ Add Payment</button>
+            <button id="refreshBtn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
           </div>
+        </div>
+
+        <div class="crud-bar">
+          <button id="openCreateModalBtn" class="btn btn-primary btn-sm" type="button">+ Create</button>
         </div>
 
         <div class="table-wrap">
@@ -97,7 +100,7 @@
           <div class="form-grid">
             <div class="field">
               <label for="concPaymentId">Payment ID</label>
-              <input id="concPaymentId" type="number" class="mono" value="101040" />
+              <input id="concPaymentId" type="number" class="mono" value="1" />
             </div>
             <div class="field">
               <label for="concIsolation">Isolation</label>
@@ -197,66 +200,105 @@
         </div>
       </div>
     </section>
+
   </main>
 
-  <!-- MODAL: ADD / EDIT PAYMENT -->
-  <div class="modal-backdrop" id="paymentModalBackdrop" hidden>
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="paymentModalTitle">
+  <!-- MODAL: CREATE PAYMENT -->
+  <div class="modal-backdrop" id="createModalBackdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="createModalTitle">
       <div class="modal-header">
-        <h3 id="paymentModalTitle">Add Payment</h3>
-        <button class="icon-btn" id="closePaymentModalBtn" type="button" aria-label="Close">&times;</button>
+        <h3 id="createModalTitle">Create Payment</h3>
+        <button class="icon-btn" data-close-modal="createModalBackdrop" type="button" aria-label="Close">&times;</button>
       </div>
-      <form id="paymentForm">
+      <form id="createForm">
         <div class="modal-body">
-          <input type="hidden" id="editPaymentId" />
-
-          <div class="field">
-            <label for="formCustomerId">Customer ID</label>
-            <input id="formCustomerId" type="number" class="mono" min="1" max="9999" required placeholder="e.g. 210" />
-          </div>
-
           <div class="form-grid">
             <div class="field">
-              <label for="formAmount">Amount ($)</label>
-              <input id="formAmount" type="number" step="0.01" min="0.01" max="999.99" class="mono" required placeholder="9.99" />
+              <label for="createCustomerId">Customer ID</label>
+              <input id="createCustomerId" type="number" class="mono" min="1" required placeholder="e.g. 210" />
             </div>
             <div class="field">
-              <label for="formStaffId">Staff</label>
-              <select id="formStaffId" required>
-                <option value="1">Staff #1</option>
-                <option value="2">Staff #2</option>
-              </select>
+              <label for="createAmount">Amount ($)</label>
+              <input id="createAmount" type="number" step="0.01" min="0.01" max="999.99" class="mono" required placeholder="9.99" />
             </div>
           </div>
-
-          <div class="field">
-            <label for="formPaymentDate">Payment Date</label>
-            <input id="formPaymentDate" type="datetime-local" class="mono" required />
+          <div class="form-grid">
+            <div class="field">
+              <label for="createStaffId">Staff ID</label>
+              <input id="createStaffId" type="number" class="mono" min="1" required value="1" placeholder="e.g. 1" />
+            </div>
+            <div class="field">
+              <label for="createPaymentDate">Payment Date</label>
+              <input id="createPaymentDate" type="datetime-local" class="mono" required />
+            </div>
           </div>
         </div>
-
         <div class="modal-footer">
-          <button class="btn btn-secondary btn-sm" id="cancelPaymentModalBtn" type="button">Cancel</button>
-          <button class="btn btn-primary btn-sm" id="submitPaymentBtn" type="submit">Save</button>
+          <button class="btn btn-secondary btn-sm" data-close-modal="createModalBackdrop" type="button">Cancel</button>
+          <button class="btn btn-primary btn-sm" type="submit">Create</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- MODAL: DELETE CONFIRM -->
+  <!-- MODAL: UPDATE PAYMENT -->
+  <div class="modal-backdrop" id="updateModalBackdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+      <div class="modal-header">
+        <h3 id="updateModalTitle">Update Payment</h3>
+        <button class="icon-btn" data-close-modal="updateModalBackdrop" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="updateForm">
+        <div class="modal-body">
+          <input id="updatePaymentId" type="hidden" />
+          <div class="form-grid">
+            <div class="field">
+              <label for="updateCustomerId">Customer ID</label>
+              <input id="updateCustomerId" type="number" class="mono" readonly />
+            </div>
+            <div class="field">
+              <label for="updateAmount">New Amount ($)</label>
+              <input id="updateAmount" type="number" step="0.01" min="0.01" max="999.99" class="mono" required placeholder="14.99" />
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="updateStaffId">Staff ID</label>
+              <input id="updateStaffId" type="number" class="mono" min="1" required placeholder="e.g. 1" />
+            </div>
+            <div class="field">
+              <label for="updatePaymentDate">Payment Date</label>
+              <input id="updatePaymentDate" type="datetime-local" class="mono" required />
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary btn-sm" data-close-modal="updateModalBackdrop" type="button">Cancel</button>
+          <button class="btn btn-primary btn-sm" type="submit">Update</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: DELETE PAYMENT -->
   <div class="modal-backdrop" id="deleteModalBackdrop" hidden>
     <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
       <div class="modal-header">
         <h3 id="deleteModalTitle">Delete Payment</h3>
-        <button class="icon-btn" id="closeDeleteModalBtn" type="button" aria-label="Close">&times;</button>
+        <button class="icon-btn" data-close-modal="deleteModalBackdrop" type="button" aria-label="Close">&times;</button>
       </div>
-      <div class="modal-body">
-        <p id="deleteModalMessage" class="muted">Confirm delete?</p>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn-secondary btn-sm" id="cancelDeleteBtn" type="button">Cancel</button>
-        <button class="btn btn-danger btn-sm" id="confirmDeleteBtn" type="button">Delete</button>
-      </div>
+      <form id="deleteForm">
+        <div class="modal-body">
+          <div class="field">
+            <label for="deletePaymentId">Payment ID</label>
+            <input id="deletePaymentId" type="number" class="mono" min="1" required placeholder="e.g. 101044" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary btn-sm" data-close-modal="deleteModalBackdrop" type="button">Cancel</button>
+          <button class="btn btn-danger btn-sm" type="submit">Delete</button>
+        </div>
+      </form>
     </div>
   </div>
 

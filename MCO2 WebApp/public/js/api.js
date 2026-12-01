@@ -28,7 +28,7 @@
     const pad = (n) => String(n).padStart(2, '0');
 
     for (let i = 0; i < count; i++) {
-      const paymentId = 101044 - i;
+      const paymentId = i + 1;
       const customerId = ((i * 73 + 112) % 900) + 1;
       const amount = amounts[i % amounts.length];
       const staffId = (i % 2) + 1;
@@ -103,7 +103,7 @@
         rows = rows.filter((r) => String(r.staff_id) === String(staff));
       }
 
-      rows.sort((a, b) => b.payment_id - a.payment_id);
+      rows.sort((a, b) => a.payment_id - b.payment_id);
 
       const total = rows.length;
       const totalPages = Math.max(1, Math.ceil(total / limit));
@@ -366,32 +366,14 @@
       return this._req('/api/status');
     }
 
-    async getPayments({ search = '', staff = 'all', page = 1, limit = 100 } = {}) {
-      const response = await this._req('/api/payments');
-      let rows = response.data;
-      const query = search.trim();
-
-      if (query) {
-        rows = rows.filter(
-          (row) => String(row.payment_id).includes(query) || String(row.customer_id).includes(query)
-        );
-      }
-      if (staff !== 'all') {
-        rows = rows.filter((row) => String(row.staff_id) === String(staff));
-      }
-
-      rows.sort((a, b) => b.payment_id - a.payment_id);
-      const total = rows.length;
-      const totalPages = Math.max(1, Math.ceil(total / limit));
-      const safePage = Math.min(Math.max(1, Number(page)), totalPages);
-
-      return {
-        data: rows.slice((safePage - 1) * limit, safePage * limit),
-        total,
-        page: safePage,
-        totalPages,
-        limit
-      };
+    getPayments({ search = '', staff = 'all', page = 1, limit = 100 } = {}) {
+      const params = new URLSearchParams({
+        search,
+        staff,
+        page: String(page),
+        limit: String(limit)
+      });
+      return this._req(`/api/payments?${params.toString()}`);
     }
 
     createPayment(payload) {
