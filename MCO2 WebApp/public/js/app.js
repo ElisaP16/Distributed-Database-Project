@@ -356,6 +356,8 @@
     $('cancelDeleteBtn').addEventListener('click', closeDeleteModal);
     $('confirmDeleteBtn').addEventListener('click', async () => {
       if (!state.pendingDeleteId) return;
+      const btn = $('confirmDeleteBtn');
+      btn.disabled = true;
       try {
         const id = state.pendingDeleteId;
         await api().deletePayment(id);
@@ -364,6 +366,8 @@
         await refreshAll();
       } catch (err) {
         showToast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
       }
     });
 
