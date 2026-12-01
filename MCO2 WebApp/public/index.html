@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Payments — Sakila DDB</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <!-- Minimal Page Title + Controls (no header bar, no node selector) -->
+    <div class="page-head">
+      <div>
+        <h1>Payments</h1>
+        <p class="page-sub mono" id="recordSummary">Showing first 100 rows</p>
+      </div>
+      <div class="head-controls">
+        <div class="consistency-pill synced" id="globalConsistencyBadge">
+          <span class="dot"></span>
+          <span id="consistencyText">Synced</span>
+        </div>
+        <div class="mode-toggle" title="Data source">
+          <button id="modeMockBtn" class="mode-btn active" type="button">Mock</button>
+          <button id="modeLiveBtn" class="mode-btn" type="button">Live</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Section Tabs -->
+    <div class="detail-tabs" role="tablist">
+      <button class="detail-tab active" data-tab="payments" role="tab" aria-selected="true" type="button">Payments</button>
+      <button class="detail-tab" data-tab="concurrency" role="tab" aria-selected="false" type="button">Concurrency</button>
+      <button class="detail-tab" data-tab="recovery" role="tab" aria-selected="false" type="button">Recovery</button>
+    </div>
+
+    <!-- ============================================================
+         TAB 1: PAYMENTS (LANDING VIEW — FIRST 100 ROWS)
+    ============================================================ -->
+    <section id="tab-payments" class="tab-panel active">
+      <div class="panel-card">
+        <div class="toolbar">
+          <div class="search-wrap">
+            <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="searchInput" type="text" placeholder="Search Payment ID or Customer ID..." />
+          </div>
+
+          <div class="toolbar-actions">
+            <select id="staffFilter" aria-label="Staff filter">
+              <option value="all">All Staff</option>
+              <option value="1">Staff #1</option>
+              <option value="2">Staff #2</option>
+            </select>
+
+            <button id="openAddModalBtn" class="btn btn-primary btn-sm" type="button">+ Add Payment</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Payment ID</th>
+                <th>Customer ID</th>
+                <th class="num">Amount</th>
+                <th>Payment Date</th>
+                <th>Staff</th>
+                <th class="actions-col"></th>
+              </tr>
+            </thead>
+            <tbody id="paymentsTableBody"></tbody>
+          </table>
+        </div>
+
+        <div class="table-footer">
+          <span class="muted mono" id="tableCountText">0 rows</span>
+          <div class="pagination">
+            <button id="prevPageBtn" class="btn btn-secondary btn-sm" type="button">Prev</button>
+            <span class="muted mono" id="pageIndicator">1 / 1</span>
+            <button id="nextPageBtn" class="btn btn-secondary btn-sm" type="button">Next</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         TAB 2: CONCURRENCY (STEP 3)
+    ============================================================ -->
+    <section id="tab-concurrency" class="tab-panel" hidden>
+      <div class="two-col">
+        <div class="panel-card pad">
+          <div class="case-pills" id="concurrencyCases">
+            <button class="case-pill active" data-case="1" type="button">Case 1 · Reads</button>
+            <button class="case-pill" data-case="2" type="button">Case 2 · Write + Read</button>
+            <button class="case-pill" data-case="3" type="button">Case 3 · Writes</button>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="concPaymentId">Payment ID</label>
+              <input id="concPaymentId" type="number" class="mono" value="101040" />
+            </div>
+            <div class="field">
+              <label for="concIsolation">Isolation</label>
+              <select id="concIsolation">
+                <option value="READ COMMITTED">READ COMMITTED</option>
+                <option value="REPEATABLE READ" selected>REPEATABLE READ</option>
+                <option value="SERIALIZABLE">SERIALIZABLE</option>
+                <option value="READ UNCOMMITTED">READ UNCOMMITTED</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="concDelay">Delay (ms)</label>
+              <input id="concDelay" type="number" class="mono" value="600" min="100" max="5000" step="100" />
+            </div>
+            <div class="field">
+              <label for="concWriteOp">Write Op</label>
+              <select id="concWriteOp">
+                <option value="UPDATE">UPDATE</option>
+                <option value="DELETE">DELETE</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-grid" id="concAmountsRow">
+            <div class="field">
+              <label for="concAmountA">Tx A Amount</label>
+              <input id="concAmountA" type="number" step="0.01" class="mono" value="19.99" />
+            </div>
+            <div class="field">
+              <label for="concAmountB">Tx B Amount</label>
+              <input id="concAmountB" type="number" step="0.01" class="mono" value="24.50" />
+            </div>
+          </div>
+
+          <button id="runConcurrencyBtn" class="btn btn-primary btn-full" type="button">Run Simulation</button>
+        </div>
+
+        <div class="panel-card pad">
+          <div class="panel-head-inline">
+            <h3>Result</h3>
+            <span class="status-badge neutral" id="concResultBadge">Idle</span>
+          </div>
+
+          <div class="compare-strip">
+            <div class="compare-cell">
+              <span class="stat-label">Node 1</span>
+              <span class="mono" id="concFinalN1">—</span>
+            </div>
+            <div class="compare-cell">
+              <span class="stat-label">Node 2</span>
+              <span class="mono" id="concFinalN2">—</span>
+            </div>
+            <div class="compare-cell">
+              <span class="stat-label">Node 3</span>
+              <span class="mono" id="concFinalN3">—</span>
+            </div>
+          </div>
+
+          <div class="timeline" id="concTimeline">
+            <div class="empty-box">Run a case to inspect execution order.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         TAB 3: RECOVERY & LOGS (STEP 4)
+    ============================================================ -->
+    <section id="tab-recovery" class="tab-panel" hidden>
+      <div class="recovery-bar">
+        <div class="preset-row">
+          <button class="btn btn-secondary btn-sm" data-failure-case="1" type="button">Case 1 · Branch &rarr; Central Fail</button>
+          <button class="btn btn-secondary btn-sm" data-failure-case="2" type="button">Case 2 · Central Recover</button>
+          <button class="btn btn-secondary btn-sm" data-failure-case="3" type="button">Case 3 · Central &rarr; Branch Fail</button>
+          <button class="btn btn-secondary btn-sm" data-failure-case="4" type="button">Case 4 · Branch Recover</button>
+        </div>
+        <button id="triggerRecoveryBtn" class="btn btn-primary btn-sm" type="button">Replay Queue</button>
+      </div>
+
+      <div class="panel-card">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Log</th>
+                <th>Time</th>
+                <th>From</th>
+                <th>To</th>
+                <th>Op</th>
+                <th>Payment</th>
+                <th>Payload</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="replicationLogBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: ADD / EDIT PAYMENT -->
+  <div class="modal-backdrop" id="paymentModalBackdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="paymentModalTitle">
+      <div class="modal-header">
+        <h3 id="paymentModalTitle">Add Payment</h3>
+        <button class="icon-btn" id="closePaymentModalBtn" type="button" aria-label="Close">&times;</button>
+      </div>
+      <form id="paymentForm">
+        <div class="modal-body">
+          <input type="hidden" id="editPaymentId" />
+
+          <div class="field">
+            <label for="formCustomerId">Customer ID</label>
+            <input id="formCustomerId" type="number" class="mono" min="1" max="9999" required placeholder="e.g. 210" />
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="formAmount">Amount ($)</label>
+              <input id="formAmount" type="number" step="0.01" min="0.01" max="999.99" class="mono" required placeholder="9.99" />
+            </div>
+            <div class="field">
+              <label for="formStaffId">Staff</label>
+              <select id="formStaffId" required>
+                <option value="1">Staff #1</option>
+                <option value="2">Staff #2</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="formPaymentDate">Payment Date</label>
+            <input id="formPaymentDate" type="datetime-local" class="mono" required />
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button class="btn btn-secondary btn-sm" id="cancelPaymentModalBtn" type="button">Cancel</button>
+          <button class="btn btn-primary btn-sm" id="submitPaymentBtn" type="submit">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: DELETE CONFIRM -->
+  <div class="modal-backdrop" id="deleteModalBackdrop" hidden>
+    <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
+      <div class="modal-header">
+        <h3 id="deleteModalTitle">Delete Payment</h3>
+        <button class="icon-btn" id="closeDeleteModalBtn" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="deleteModalMessage" class="muted">Confirm delete?</p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary btn-sm" id="cancelDeleteBtn" type="button">Cancel</button>
+        <button class="btn btn-danger btn-sm" id="confirmDeleteBtn" type="button">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script src="/js/api.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>
