@@ -2,7 +2,7 @@ const cors = require('cors');
 const express = require('express');
 const app = express();
 const path = require('path');
-const port = 3000;
+const port = process.env.PORT || 3000;
 // const db = require('./config/db');
 const connectionPool = require('./config/connectionPool');
 
