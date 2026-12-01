@@ -1,18 +1,21 @@
 (function () {
   const state = {
-    mode: 'mock', // 'mock' | 'live'
-    activeTab: 'payments', // 'payments' | 'concurrency' | 'recovery'
+    mode: 'live', // Defaults to real MySQL backend; falls back to 'mock' if unavailable
+    activeTab: 'payments',
     search: '',
     staff: 'all',
     page: 1,
     limit: 100,
     selectedConcCase: 1,
-    pendingDeleteId: null,
     cachedRows: []
   };
 
   const $ = (id) => document.getElementById(id);
   const api = () => (state.mode === 'live' ? window.SakilaAPI.live : window.SakilaAPI.mock);
+
+  function nowLocalInput() {
+    return new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  }
 
   function showToast(message, type = 'success') {
     const container = $('toastContainer');
@@ -20,7 +23,7 @@
     el.className = `toast ${type}`;
     el.textContent = message;
     container.appendChild(el);
-    setTimeout(() => el.remove(), 3600);
+    setTimeout(() => el.remove(), 3800);
   }
 
   function switchTab(tabName) {
@@ -51,11 +54,13 @@
         badge.className = 'consistency-pill drift';
         text.textContent = `${status.pendingTotal} Queued`;
       }
+      return true;
     } catch (err) {
       if (state.mode === 'live') {
-        showToast('Live API unavailable. Switched to Mock.', 'warn');
+        showToast('Database API unreachable. Switched to Mock.', 'warn');
         setMode('mock');
       }
+      return false;
     }
   }
 
@@ -72,6 +77,10 @@
 
       state.cachedRows = res.data;
 
+      if (res.data.length && !$('concPaymentId').dataset.userEdited) {
+        $('concPaymentId').value = res.data[0].payment_id;
+      }
+
       if (!res.data.length) {
         tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding: 30px; color: var(--text-muted);">No matching records.</td></tr>`;
       } else {
@@ -86,8 +95,8 @@
                 <td class="mono">#${row.staff_id}</td>
                 <td class="actions-col">
                   <div class="row-actions">
-                    <button class="btn btn-secondary btn-sm" data-edit="${row.payment_id}" type="button">Edit</button>
-                    <button class="btn btn-ghost btn-sm" data-delete="${row.payment_id}" type="button">Delete</button>
+                    <button class="btn btn-secondary btn-sm" data-fill-edit="${row.payment_id}" type="button">Edit</button>
+                    <button class="btn btn-ghost btn-sm" data-fill-delete="${row.payment_id}" type="button">Delete</button>
                   </div>
                 </td>
               </tr>
@@ -150,50 +159,18 @@
   }
 
   async function refreshAll() {
-    await refreshStatus();
+    const ok = await refreshStatus();
+    if (!ok) return;
     await refreshPayments();
     await refreshReplicationLog();
   }
 
   function setMode(newMode) {
     state.mode = newMode;
-    $('modeMockBtn').classList.toggle('active', newMode === 'mock');
     $('modeLiveBtn').classList.toggle('active', newMode === 'live');
+    $('modeMockBtn').classList.toggle('active', newMode === 'mock');
+    state.page = 1;
     refreshAll();
-  }
-
-  // Modals
-  function openPaymentModal(existing = null) {
-    const isEdit = Boolean(existing);
-    $('paymentModalTitle').textContent = isEdit ? `Edit #${existing.payment_id}` : 'Add Payment';
-    $('editPaymentId').value = isEdit ? existing.payment_id : '';
-
-    const cust = $('formCustomerId');
-    cust.value = isEdit ? existing.customer_id : '';
-    cust.disabled = isEdit;
-
-    $('formAmount').value = isEdit ? Number(existing.amount).toFixed(2) : '';
-    $('formStaffId').value = isEdit ? String(existing.staff_id) : '1';
-
-    const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-    $('formPaymentDate').value = isEdit ? existing.payment_date.replace(' ', 'T').slice(0, 16) : nowLocal;
-
-    $('paymentModalBackdrop').hidden = false;
-  }
-
-  function closePaymentModal() {
-    $('paymentModalBackdrop').hidden = true;
-  }
-
-  function openDeleteModal(paymentId) {
-    state.pendingDeleteId = Number(paymentId);
-    $('deleteModalMessage').textContent = `Delete payment #${paymentId}?`;
-    $('deleteModalBackdrop').hidden = false;
-  }
-
-  function closeDeleteModal() {
-    state.pendingDeleteId = null;
-    $('deleteModalBackdrop').hidden = true;
   }
 
   // Concurrency Runner
@@ -249,7 +226,7 @@
       if (caseNum === 1) {
         await api().toggleNode(1, false);
         const res = await api().createPayment(
-          { customer_id: 210, amount: 14.99, payment_date: new Date().toISOString().slice(0, 19), staff_id: 1 },
+          { customer_id: 210, amount: 14.99, payment_date: nowLocalInput(), staff_id: 1 },
           2
         );
         showToast(`Case 1: #${res.record.payment_id} queued for Central`, 'warn');
@@ -260,7 +237,7 @@
       } else if (caseNum === 3) {
         await api().toggleNode(3, false);
         const res = await api().createPayment(
-          { customer_id: 610, amount: 22.5, payment_date: new Date().toISOString().slice(0, 19), staff_id: 2 },
+          { customer_id: 610, amount: 22.5, payment_date: nowLocalInput(), staff_id: 2 },
           1
         );
         showToast(`Case 3: #${res.record.payment_id} queued for Branch`, 'warn');
@@ -276,16 +253,20 @@
   }
 
   function bindEvents() {
+    // Default timestamps on Create & Update forms
+    $('createPaymentDate').value = nowLocalInput();
+    $('updatePaymentDate').value = nowLocalInput();
+
     // Tabs
     document.querySelectorAll('.detail-tab').forEach((btn) => {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
 
     // Mode toggle
-    $('modeMockBtn').addEventListener('click', () => setMode('mock'));
     $('modeLiveBtn').addEventListener('click', () => setMode('live'));
+    $('modeMockBtn').addEventListener('click', () => setMode('mock'));
 
-    // Search, filter, pagination
+    // Search, filter, refresh, pagination
     $('searchInput').addEventListener('input', (e) => {
       state.search = e.target.value;
       state.page = 1;
@@ -297,6 +278,8 @@
       state.page = 1;
       refreshPayments();
     });
+
+    $('refreshBtn').addEventListener('click', refreshAll);
 
     $('prevPageBtn').addEventListener('click', () => {
       if (state.page > 1) {
@@ -310,57 +293,123 @@
       refreshPayments();
     });
 
-    // Row actions
-    $('paymentsTableBody').addEventListener('click', (e) => {
-      const editBtn = e.target.closest('[data-edit]');
-      if (editBtn) {
-        const row = state.cachedRows.find((r) => r.payment_id === Number(editBtn.dataset.edit));
-        if (row) openPaymentModal(row);
-        return;
-      }
-      const delBtn = e.target.closest('[data-delete]');
-      if (delBtn) openDeleteModal(delBtn.dataset.delete);
+    // Modal open / close helpers
+    function openModal(id) {
+      $(id).hidden = false;
+    }
+
+    function closeModal(id) {
+      $(id).hidden = true;
+    }
+
+    document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+      btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
     });
 
-    // Add / Edit Modal
-    $('openAddModalBtn').addEventListener('click', () => openPaymentModal(null));
-    $('closePaymentModalBtn').addEventListener('click', closePaymentModal);
-    $('cancelPaymentModalBtn').addEventListener('click', closePaymentModal);
+    ['createModalBackdrop', 'updateModalBackdrop', 'deleteModalBackdrop'].forEach((id) => {
+      $(id).addEventListener('click', (e) => {
+        if (e.target === $(id)) closeModal(id);
+      });
+    });
 
-    $('paymentForm').addEventListener('submit', async (e) => {
+    // CRUD bar buttons under search bar
+    $('openCreateModalBtn').addEventListener('click', () => {
+      $('createPaymentDate').value = nowLocalInput();
+      openModal('createModalBackdrop');
+      $('createCustomerId').focus();
+    });
+
+    $('openUpdateModalBtn').addEventListener('click', () => {
+      if (!$('updatePaymentDate').value) $('updatePaymentDate').value = nowLocalInput();
+      openModal('updateModalBackdrop');
+      $('updatePaymentId').focus();
+    });
+
+    $('openDeleteModalBtn').addEventListener('click', () => {
+      openModal('deleteModalBackdrop');
+      $('deletePaymentId').focus();
+    });
+
+    // Table Edit / Delete buttons open the respective modal pre-filled
+    $('paymentsTableBody').addEventListener('click', (e) => {
+      const editBtn = e.target.closest('[data-fill-edit]');
+      if (editBtn) {
+        const row = state.cachedRows.find((r) => r.payment_id === Number(editBtn.dataset.fillEdit));
+        if (row) {
+          $('updatePaymentId').value = row.payment_id;
+          $('updateAmount').value = Number(row.amount).toFixed(2);
+          $('updateStaffId').value = String(row.staff_id);
+          $('updatePaymentDate').value = row.payment_date.replace(' ', 'T').slice(0, 16);
+          openModal('updateModalBackdrop');
+          $('updateAmount').focus();
+        }
+        return;
+      }
+
+      const delBtn = e.target.closest('[data-fill-delete]');
+      if (delBtn) {
+        $('deletePaymentId').value = delBtn.dataset.fillDelete;
+        openModal('deleteModalBackdrop');
+      }
+    });
+
+    // CREATE Form
+    $('createForm').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const editId = $('editPaymentId').value;
-      const payload = {
-        customer_id: Number($('formCustomerId').value),
-        amount: Number($('formAmount').value),
-        staff_id: Number($('formStaffId').value),
-        payment_date: $('formPaymentDate').value
-      };
-
       try {
-        const res = editId
-          ? await api().updatePayment(editId, payload)
-          : await api().createPayment(payload);
-
-        const id = editId || res.record.payment_id;
-        showToast(editId ? `Payment #${id} updated.` : `Payment #${id} added.`, 'success');
-        closePaymentModal();
+        const res = await api().createPayment({
+          customer_id: Number($('createCustomerId').value),
+          amount: Number($('createAmount').value),
+          staff_id: Number($('createStaffId').value),
+          payment_date: $('createPaymentDate').value
+        });
+        const msg = res.queuedFor
+          ? `Created #${res.record.payment_id} (queued for Node ${res.queuedFor})`
+          : `Created #${res.record.payment_id} and replicated`;
+        showToast(msg, res.queuedFor ? 'warn' : 'success');
+        $('createCustomerId').value = '';
+        $('createAmount').value = '';
+        $('createPaymentDate').value = nowLocalInput();
+        closeModal('createModalBackdrop');
         await refreshAll();
       } catch (err) {
         showToast(err.message, 'error');
       }
     });
 
-    // Delete Modal
-    $('closeDeleteModalBtn').addEventListener('click', closeDeleteModal);
-    $('cancelDeleteBtn').addEventListener('click', closeDeleteModal);
-    $('confirmDeleteBtn').addEventListener('click', async () => {
-      if (!state.pendingDeleteId) return;
+    // UPDATE Form
+    $('updateForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const id = Number($('updatePaymentId').value);
       try {
-        const id = state.pendingDeleteId;
-        await api().deletePayment(id);
-        showToast(`Payment #${id} deleted.`, 'success');
-        closeDeleteModal();
+        const res = await api().updatePayment(id, {
+          amount: Number($('updateAmount').value),
+          staff_id: Number($('updateStaffId').value),
+          payment_date: $('updatePaymentDate').value
+        });
+        const msg = res.queuedFor
+          ? `Updated #${id} (queued for Node ${res.queuedFor})`
+          : `Updated #${id} and replicated`;
+        showToast(msg, res.queuedFor ? 'warn' : 'success');
+        closeModal('updateModalBackdrop');
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
+    // DELETE Form
+    $('deleteForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const id = Number($('deletePaymentId').value);
+      try {
+        const res = await api().deletePayment(id);
+        const msg = res.queuedFor
+          ? `Deleted #${id} (queued for Node ${res.queuedFor})`
+          : `Deleted #${id} across nodes`;
+        showToast(msg, res.queuedFor ? 'warn' : 'success');
+        $('deletePaymentId').value = '';
+        closeModal('deleteModalBackdrop');
         await refreshAll();
       } catch (err) {
         showToast(err.message, 'error');
@@ -368,6 +417,10 @@
     });
 
     // Concurrency
+    $('concPaymentId').addEventListener('input', (e) => {
+      e.target.dataset.userEdited = '1';
+    });
+
     document.querySelectorAll('#concurrencyCases .case-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
         document.querySelectorAll('#concurrencyCases .case-pill').forEach((b) => b.classList.remove('active'));

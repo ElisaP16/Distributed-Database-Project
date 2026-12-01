@@ -17,7 +17,9 @@ app.use(express.json());
 //ADD ROUTES BELOW
 
 var node1Routes = require('./routes/node_routes');
+var apiRoutes = require('./routes/api_routes');
 app.use('/api/node1', node1Routes);
+app.use('/api', apiRoutes);
 
 app.post('/api/data', (req, res) => {
   const data = req.body;
