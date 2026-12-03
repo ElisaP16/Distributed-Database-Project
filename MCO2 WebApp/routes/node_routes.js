@@ -15,18 +15,14 @@ function getReplicaPool(customerId) {
 //SELECT ALL
 router.get('/', async function(req, res) {
     try {
-        const [node2Payments] = await connection
-            .getPool('pool2')
-            .promise()
-            .query('SELECT * FROM payments');
-        const [node3Payments] = await connection
-            .getPool('pool3')
+        const [node2Payments] = await connection //select from node 1
+            .getPool('pool1')
             .promise()
             .query('SELECT * FROM payments');
 
         res.status(200).json({
             message: 'Sample data retrieved from payments',
-            data: [...node2Payments, ...node3Payments]
+            //data: [...node2Payments, ...node3Payments]
         });
     } catch (err) {
         console.error('Error occurred while selecting sample data from payments: ', err);
@@ -119,18 +115,46 @@ router.post('/', async function(req, res, next) {
 
     let sourceResult;
     try {
-        [sourceResult] = await connection
-            .getPool('pool1')
-            .promise()
-            .query('INSERT INTO payments SET ?', payment);
+        [sourceResult] = await connection.getPool('pool1').promise().query('SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?', ['transactions_sakila', 'payments']);
+        
+        var nextInsertId = sourceResult[0].AUTO_INCREMENT;
+        if (replicaPool === 'pool2') {
+            var insert_id = nextInsertId+1;//offset by 1
+        }else if (replicaPool === 'pool3') {
+            var insert_id = nextInsertId+2;//offset by 2
+        }//so that they dont have a payment_id conflict when inserting into node 1
 
+        //insert into either node 2 or node 3 depending on the customer_id
+        await connection
+            .getPool(replicaPool)
+            .promise()
+            .query('START TRANSACTION');
+
+        console.log('testing: code ran here');
         await connection
             .getPool(replicaPool)
             .promise()
             .query('INSERT INTO payments SET ?', {
                 ...payment,
-                payment_id: sourceResult.insertId
+                payment_id: insert_id
             });
+
+        // Log the insert operation in the logs table of the replica pool
+        await connection
+            .getPool(replicaPool)
+            .promise()
+            .query('INSERT INTO logs (log_id, affected_payment, operation, old_data, new_data) VALUES (?, ?, ?, ?, ?)', [
+                insert_id,
+                'INSERT',
+                JSON.stringify({}),
+                JSON.stringify(payment)
+            ]);
+        
+        //COMMIT
+        await connection
+            .getPool(replicaPool)
+            .promise()
+            .query('COMMIT');
 
         const record = { payment_id: sourceResult.insertId, ...payment };
         console.log('Payment inserted with ID: ', sourceResult.insertId, ' into pool1 and ', replicaPool);
@@ -147,7 +171,7 @@ router.post('/', async function(req, res, next) {
         if (sourceResult) {
             try {
                 await connection
-                    .getPool('pool1')
+                    .getPool(replicaPool)
                     .promise()
                     .query('DELETE FROM payments WHERE payment_id = ?', [sourceResult.insertId]);
             } catch (rollbackError) {
