@@ -275,8 +275,13 @@ router.get('/payments', async (req, res) => {
     const params = [];
 
     if (search) {
-      where.push('(CAST(payment_id AS CHAR) LIKE ? OR CAST(customer_id AS CHAR) LIKE ?)');
-      params.push(`%${search}%`, `%${search}%`);
+      const cleaned = search.replace(/^#/, '');
+      if (/^\d+$/.test(cleaned)) {
+        where.push('payment_id = ?');
+        params.push(Number(cleaned));
+      } else {
+        where.push('1 = 0');
+      }
     }
 
     if (staff !== 'all' && /^\d+$/.test(staff)) {

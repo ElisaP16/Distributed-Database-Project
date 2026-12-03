@@ -1,6 +1,7 @@
 (function () {
+  const api = window.SakilaAPI;
+
   const state = {
-    mode: 'live', // Defaults to real MySQL backend; falls back to 'mock' if unavailable
     activeTab: 'payments',
     search: '',
     staff: 'all',
@@ -11,7 +12,6 @@
   };
 
   const $ = (id) => document.getElementById(id);
-  const api = () => (state.mode === 'live' ? window.SakilaAPI.live : window.SakilaAPI.mock);
 
   function nowLocalInput() {
     return new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -43,7 +43,7 @@
 
   async function refreshStatus() {
     try {
-      const status = await api().getStatus();
+      const status = await api.getStatus();
       const badge = $('globalConsistencyBadge');
       const text = $('consistencyText');
 
@@ -56,10 +56,10 @@
       }
       return true;
     } catch (err) {
-      if (state.mode === 'live') {
-        showToast('Database API unreachable. Switched to Mock.', 'warn');
-        setMode('mock');
-      }
+      const badge = $('globalConsistencyBadge');
+      badge.className = 'consistency-pill drift';
+      $('consistencyText').textContent = 'Offline';
+      showToast(err.message || 'Database API unreachable.', 'error');
       return false;
     }
   }
@@ -68,7 +68,7 @@
     const tbody = $('paymentsTableBody');
 
     try {
-      const res = await api().getPayments({
+      const res = await api.getPayments({
         search: state.search,
         staff: state.staff,
         page: state.page,
@@ -124,7 +124,7 @@
 
   async function refreshReplicationLog() {
     try {
-      const logs = await api().getReplicationLog();
+      const logs = await api.getReplicationLog();
       const tbody = $('replicationLogBody');
       if (!logs.length) {
         tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding: 28px; color: var(--text-muted);">No queued or replayed logs.</td></tr>`;
@@ -167,14 +167,6 @@
     await refreshReplicationLog();
   }
 
-  function setMode(newMode) {
-    state.mode = newMode;
-    $('modeLiveBtn').classList.toggle('active', newMode === 'live');
-    $('modeMockBtn').classList.toggle('active', newMode === 'mock');
-    state.page = 1;
-    refreshAll();
-  }
-
   // Concurrency Runner
   async function handleRunConcurrency() {
     const btn = $('runConcurrencyBtn');
@@ -184,7 +176,7 @@
     badge.innerHTML = '<span class="dot"></span>Running';
 
     try {
-      const res = await api().simulateConcurrency({
+      const res = await api.simulateConcurrency({
         caseNum: state.selectedConcCase,
         paymentId: Number($('concPaymentId').value),
         isolation: $('concIsolation').value,
@@ -226,26 +218,26 @@
   async function runFailureCase(caseNum) {
     try {
       if (caseNum === 1) {
-        await api().toggleNode(1, false);
-        const res = await api().createPayment(
+        await api.toggleNode(1, false);
+        const res = await api.createPayment(
           { customer_id: 210, amount: 14.99, payment_date: nowLocalInput(), staff_id: 1 },
           2
         );
         showToast(`Case 1: #${res.record.payment_id} queued for Central`, 'warn');
       } else if (caseNum === 2) {
-        await api().toggleNode(1, true);
-        const rec = await api().recoverAll();
+        await api.toggleNode(1, true);
+        const rec = await api.recoverAll();
         showToast(`Case 2: Replayed ${rec.replayedCount} log(s) to Central`, 'success');
       } else if (caseNum === 3) {
-        await api().toggleNode(3, false);
-        const res = await api().createPayment(
+        await api.toggleNode(3, false);
+        const res = await api.createPayment(
           { customer_id: 610, amount: 22.5, payment_date: nowLocalInput(), staff_id: 2 },
           1
         );
         showToast(`Case 3: #${res.record.payment_id} queued for Branch`, 'warn');
       } else if (caseNum === 4) {
-        await api().toggleNode(3, true);
-        const rec = await api().recoverAll();
+        await api.toggleNode(3, true);
+        const rec = await api.recoverAll();
         showToast(`Case 4: Replayed ${rec.replayedCount} log(s) to Branch`, 'success');
       }
       await refreshAll();
@@ -263,10 +255,6 @@
     document.querySelectorAll('.detail-tab').forEach((btn) => {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
-
-    // Mode toggle
-    $('modeLiveBtn').addEventListener('click', () => setMode('live'));
-    $('modeMockBtn').addEventListener('click', () => setMode('mock'));
 
     // Search, filter, refresh, pagination
     $('searchInput').addEventListener('input', (e) => {
@@ -349,7 +337,7 @@
     $('createForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
-        const res = await api().createPayment({
+        const res = await api.createPayment({
           customer_id: Number($('createCustomerId').value),
           amount: Number($('createAmount').value),
           staff_id: Number($('createStaffId').value),
@@ -374,7 +362,7 @@
       e.preventDefault();
       const id = Number($('updatePaymentId').value);
       try {
-        const res = await api().updatePayment(id, {
+        const res = await api.updatePayment(id, {
           amount: Number($('updateAmount').value),
           staff_id: Number($('updateStaffId').value),
           payment_date: $('updatePaymentDate').value
@@ -397,7 +385,7 @@
       const btn = $('deleteForm').querySelector('button[type="submit"]');
       btn.disabled = true;
       try {
-        const res = await api().deletePayment(id);
+        const res = await api.deletePayment(id);
         const msg = res.queuedFor
           ? `Deleted #${id} (queued for Node ${res.queuedFor})`
           : `Deleted #${id} across nodes`;
@@ -431,7 +419,7 @@
     // Recovery
     $('triggerRecoveryBtn').addEventListener('click', async () => {
       try {
-        const rec = await api().recoverAll();
+        const rec = await api.recoverAll();
         showToast(
           rec.replayedCount > 0 ? `Replayed ${rec.replayedCount} queued log(s)` : 'Nothing to replay',
           rec.replayedCount > 0 ? 'success' : 'warn'
