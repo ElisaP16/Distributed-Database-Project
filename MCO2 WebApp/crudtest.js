@@ -16,7 +16,7 @@ function run(request) {
 
 // IMPORTANT: Keep only one run(...) line uncommented at a time.
 
-//run(axios.get(baseUrl)); // GET all payments from nodes 2 and 3
+run(axios.get(baseUrl)); // GET all payments from nodes 2 and 3
 // run(axios.get(`${baseUrl}/2`)); // GET payments for staff ID 1 (node 2)
 // run(axios.post(baseUrl)); // POST a sample payment
 // run(axios.put(`${baseUrl}/${paymentId}`)); // PUT: change payment amount to 20
