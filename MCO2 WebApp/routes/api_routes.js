@@ -27,6 +27,51 @@ function getPool(nodeId) {
   return connectionPool.getPool(`pool${nodeId}`).promise();
 }
 
+async function withTransaction(nodeId, operation, isolation) {
+  const conn = await getPool(nodeId).getConnection();
+  try {
+    if (isolation) await conn.query(`SET TRANSACTION ISOLATION LEVEL ${isolation}`);
+    await conn.query('START TRANSACTION;');
+    const result = await operation(conn);
+    await conn.query('COMMIT;');
+    return result;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function withTransactions(nodeIds, operation) {
+  const connections = new Map();
+  try {
+    for (const nodeId of nodeIds) {
+      const conn = await getPool(nodeId).getConnection();
+      connections.set(nodeId, conn);
+      await conn.query('START TRANSACTION;');
+    }
+    const result = await operation(connections);
+    for (const conn of connections.values()) {
+      await conn.query('COMMIT;');
+    }
+    return result;
+  } catch (err) {
+    for (const conn of connections.values()) {
+      try {
+        await conn.rollback();
+      } catch (rollbackErr) {
+        console.error('Failed to roll back read transaction:', rollbackErr);
+      }
+    }
+    throw err;
+  } finally {
+    for (const conn of connections.values()) {
+      conn.release();
+    }
+  }
+}
+
 function formatDate(val) {
   if (!val) return '';
   if (typeof val === 'string') return val.replace('T', ' ').slice(0, 19);
@@ -46,42 +91,6 @@ function normalizePayment(row) {
   };
 }
 
-// Ensure replication_log table exists on a given node
-async function ensureReplicationLogTable(nodeId) {
-  const pool = getPool(nodeId);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS replication_log (
-      log_id       INT          NOT NULL AUTO_INCREMENT,
-      origin_node  TINYINT      NOT NULL,
-      target_node  TINYINT      NOT NULL,
-      operation    VARCHAR(16)  NOT NULL,
-      payment_id   INT          NOT NULL,
-      customer_id  INT          NOT NULL,
-      amount       DECIMAL(5,2) NULL,
-      payment_date DATETIME     NULL,
-      staff_id     INT          NULL,
-      status       VARCHAR(16)  NOT NULL DEFAULT 'PENDING',
-      created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      applied_at   DATETIME     NULL,
-      PRIMARY KEY (log_id),
-      KEY idx_status_target (status, target_node)
-    ) ENGINE = InnoDB;
-  `);
-}
-
-let logTablesInitialized = false;
-async function initLogTables() {
-  if (logTablesInitialized) return;
-  for (const nid of [1, 2, 3]) {
-    try {
-      await ensureReplicationLogTable(nid);
-    } catch (err) {
-      console.warn(`Could not initialize replication_log on Node ${nid}:`, err.message);
-    }
-  }
-  logTablesInitialized = true;
-}
-
 async function isNodeReachable(nodeId) {
   if (!nodeOnline[nodeId]) return false;
   try {
@@ -92,33 +101,39 @@ async function isNodeReachable(nodeId) {
   }
 }
 
-async function queueReplication(originNode, targetNode, operation, payment) {
-  await initLogTables();
-  const [res] = await getPool(originNode).query(
-    `INSERT INTO replication_log
-      (origin_node, target_node, operation, payment_id, customer_id, amount, payment_date, staff_id, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
-    [
-      originNode,
-      targetNode,
-      operation,
-      payment.payment_id,
-      payment.customer_id,
-      payment.amount ?? null,
-      payment.payment_date ? formatDate(payment.payment_date) : null,
-      payment.staff_id ?? null
-    ]
+async function markTransLogComplete(logId) {
+  if (!logId) return;
+  await withTransaction(1, (conn) =>
+    conn.query(
+      `UPDATE trans_logs SET replication_status = 'COMPLETE' WHERE log_id = ?`,
+      [logId]
+    )
   );
-  return res.insertId;
 }
 
-async function applyOpToNode(nodeId, operation, payment, isolation = 'REPEATABLE READ') {
+async function applyOpToNode(
+  nodeId,
+  operation,
+  payment,
+  isolation = 'REPEATABLE READ',
+  replicationStatus = null
+) {
   const conn = await getPool(nodeId).getConnection();
   try {
     await conn.query(`SET TRANSACTION ISOLATION LEVEL ${isolation}`);
-    await conn.beginTransaction();
+    await conn.query('START TRANSACTION;');
 
     let insertId = payment.payment_id || null;
+    let oldData = {};
+
+    if (payment.payment_id) {
+      const [existingRows] = await conn.query(
+        `SELECT payment_id, customer_id, amount, payment_date, staff_id
+         FROM payments WHERE payment_id = ? FOR UPDATE`,
+        [payment.payment_id]
+      );
+      if (existingRows.length) oldData = normalizePayment(existingRows[0]);
+    }
 
     if (operation === 'INSERT') {
       if (payment.payment_id) {
@@ -151,8 +166,29 @@ async function applyOpToNode(nodeId, operation, payment, isolation = 'REPEATABLE
       await conn.query(`DELETE FROM payments WHERE payment_id = ?`, [payment.payment_id]);
     }
 
-    await conn.commit();
-    return insertId;
+    let newData = {};
+    if (operation !== 'DELETE' && insertId) {
+      const [updatedRows] = await conn.query(
+        `SELECT payment_id, customer_id, amount, payment_date, staff_id
+         FROM payments WHERE payment_id = ?`,
+        [insertId]
+      );
+      if (updatedRows.length) newData = normalizePayment(updatedRows[0]);
+    }
+
+    let logId = null;
+    if (replicationStatus && insertId && (Object.keys(oldData).length || Object.keys(newData).length)) {
+      const [logResult] = await conn.query(
+        `INSERT INTO trans_logs
+          (affected_payment, operation, old_data, new_data, time_of_trans, replication_status)
+         VALUES (?, ?, ?, ?, NOW(), ?)`,
+        [insertId, operation, JSON.stringify(oldData), JSON.stringify(newData), replicationStatus]
+      );
+      logId = logResult.insertId;
+    }
+
+    await conn.query('COMMIT;');
+    return replicationStatus ? { paymentId: insertId, logId } : insertId;
   } catch (err) {
     await conn.rollback();
     throw err;
@@ -164,58 +200,48 @@ async function applyOpToNode(nodeId, operation, payment, isolation = 'REPEATABLE
 async function findPaymentAnyNode(paymentId) {
   for (const nid of [1, 2, 3]) {
     if (!(await isNodeReachable(nid))) continue;
-    const [rows] = await getPool(nid).query(
-      'SELECT payment_id, customer_id, amount, payment_date, staff_id FROM payments WHERE payment_id = ?',
-      [paymentId]
+    const [rows] = await withTransaction(
+      nid,
+      (conn) => conn.query(
+        'SELECT payment_id, customer_id, amount, payment_date, staff_id FROM payments WHERE payment_id = ?',
+        [paymentId]
+      )
     );
     if (rows.length) return normalizePayment(rows[0]);
   }
   return null;
 }
 
-async function executeDistributedWrite(operation, payment, preferredOrigin = HOST_NODE_ID) {
+async function executeDistributedWrite(operation, payment) {
   const shardNode = shardForCustomer(payment.customer_id);
-  const primary = preferredOrigin === 1 ? 1 : shardNode;
-  const replica = primary === 1 ? shardNode : 1;
-
-  const primaryUp = await isNodeReachable(primary);
-  const replicaUp = await isNodeReachable(replica);
-
-  if (!primaryUp && !replicaUp) {
-    throw new Error(`Both Node ${primary} and Node ${replica} are offline. Write aborted.`);
+  if (!(await isNodeReachable(1))) {
+    throw new Error('Primary Node 1 is offline. Write aborted.');
   }
 
-  let executedOn = primary;
+  const primaryResult = await applyOpToNode(1, operation, payment, 'REPEATABLE READ', 'PENDING');
+  const finalPayment = { ...payment, payment_id: primaryResult.paymentId };
   let replicatedTo = null;
   let queuedFor = null;
-  let finalPayment = { ...payment };
 
-  if (primaryUp) {
-    const assignedId = await applyOpToNode(primary, operation, finalPayment);
-    if (assignedId) finalPayment.payment_id = assignedId;
-
-    if (replicaUp) {
-      try {
-        await applyOpToNode(replica, operation, finalPayment);
-        replicatedTo = replica;
-      } catch (repErr) {
-        await queueReplication(primary, replica, operation, finalPayment);
-        queuedFor = replica;
-      }
-    } else {
-      await queueReplication(primary, replica, operation, finalPayment);
-      queuedFor = replica;
+  if (await isNodeReachable(shardNode)) {
+    try {
+      await applyOpToNode(shardNode, operation, finalPayment, 'REPEATABLE READ', 'DONE');
+      await markTransLogComplete(primaryResult.logId);
+      replicatedTo = shardNode;
+    } catch (repErr) {
+      console.warn(`Replication from Node 1 to Node ${shardNode} is pending:`, repErr.message);
+      queuedFor = shardNode;
     }
   } else {
-    // Transparent failover to surviving peer
-    executedOn = replica;
-    const assignedId = await applyOpToNode(replica, operation, finalPayment);
-    if (assignedId) finalPayment.payment_id = assignedId;
-    await queueReplication(replica, primary, operation, finalPayment);
-    queuedFor = primary;
+    queuedFor = shardNode;
   }
 
-  return { record: finalPayment, executedOn, replicatedTo, queuedFor };
+  return {
+    record: finalPayment,
+    executedOn: 1,
+    replicatedTo,
+    queuedFor
+  };
 }
 
 // ============================================================================
@@ -223,7 +249,6 @@ async function executeDistributedWrite(operation, payment, preferredOrigin = HOS
 // ============================================================================
 router.get('/status', async (req, res) => {
   try {
-    await initLogTables();
     const counts = { 1: 0, 2: 0, 3: 0 };
     const statusMap = { 1: false, 2: false, 3: false };
     let pendingTotal = 0;
@@ -232,12 +257,19 @@ router.get('/status', async (req, res) => {
       const up = await isNodeReachable(nid);
       statusMap[nid] = up;
       if (up) {
-        const [[cntRow]] = await getPool(nid).query('SELECT COUNT(*) AS cnt FROM payments');
-        counts[nid] = Number(cntRow.cnt);
-        const [[pendRow]] = await getPool(nid).query(
-          "SELECT COUNT(*) AS cnt FROM replication_log WHERE status = 'PENDING'"
-        );
-        pendingTotal += Number(pendRow.cnt);
+        const nodeCounts = await withTransaction(nid, async (conn) => {
+          const [[cntRow]] = await conn.query('SELECT COUNT(*) AS cnt FROM payments');
+          let pending = 0;
+          if (nid === 1) {
+            const [[pendRow]] = await conn.query(
+              "SELECT COUNT(*) AS cnt FROM trans_logs WHERE replication_status = 'PENDING'"
+            );
+            pending = Number(pendRow.cnt);
+          }
+          return { count: Number(cntRow.cnt), pending };
+        });
+        counts[nid] = nodeCounts.count;
+        pendingTotal += nodeCounts.pending;
       }
     }
 
@@ -288,68 +320,79 @@ router.get('/payments', async (req, res) => {
 
     // Transparently serve from Central Node 1 if up, else fail over to Node 2 + Node 3
     if (await isNodeReachable(1)) {
-      const pool = getPool(1);
-      const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM payments ${whereClause}`, params);
-      const totalPages = Math.max(1, Math.ceil(Number(total) / limit));
-      const page = Math.min(requestedPage, totalPages);
-      const offset = (page - 1) * limit;
-      const [rows] = await pool.query(
-        `SELECT payment_id, customer_id, amount, payment_date, staff_id
-         FROM payments ${whereClause}
-         ORDER BY payment_id ASC
-         LIMIT ? OFFSET ?`,
-        [...params, limit, offset]
-      );
+      const result = await withTransaction(1, async (conn) => {
+        const [[{ total }]] = await conn.query(
+          `SELECT COUNT(*) AS total FROM payments ${whereClause}`,
+          params
+        );
+        const totalPages = Math.max(1, Math.ceil(Number(total) / limit));
+        const page = Math.min(requestedPage, totalPages);
+        const offset = (page - 1) * limit;
+        const [rows] = await conn.query(
+          `SELECT payment_id, customer_id, amount, payment_date, staff_id
+           FROM payments ${whereClause}
+           ORDER BY payment_id ASC
+           LIMIT ? OFFSET ?`,
+          [...params, limit, offset]
+        );
 
-      return res.json({
-        data: rows.map(normalizePayment),
-        total: Number(total),
-        page,
-        totalPages,
-        limit
+        return {
+          data: rows.map(normalizePayment),
+          total: Number(total),
+          page,
+          totalPages,
+          limit
+        };
       });
+
+      return res.json(result);
     }
 
     // Failover read from surviving branch nodes
     const availableNodes = [];
-    let total = 0;
     for (const nid of [2, 3]) {
-      if (!(await isNodeReachable(nid))) continue;
-      const pool = getPool(nid);
-      const [[cntRow]] = await pool.query(`SELECT COUNT(*) AS total FROM payments ${whereClause}`, params);
-      total += Number(cntRow.total);
-      availableNodes.push(nid);
+      if (await isNodeReachable(nid)) availableNodes.push(nid);
     }
 
     if (availableNodes.length === 0) {
       return res.status(503).json({ error: 'All database nodes are currently offline.' });
     }
 
-    const totalPages = Math.max(1, Math.ceil(total / limit));
-    const page = Math.min(requestedPage, totalPages);
-    const offset = (page - 1) * limit;
-    const combined = [];
-    for (const nid of availableNodes) {
-      const pool = getPool(nid);
-      const [rows] = await pool.query(
-        `SELECT payment_id, customer_id, amount, payment_date, staff_id
-         FROM payments ${whereClause}
-         ORDER BY payment_id ASC
-         LIMIT ?`,
-        [...params, offset + limit]
-      );
-      combined.push(...rows.map(normalizePayment));
-    }
+    const result = await withTransactions(availableNodes, async (connections) => {
+      let total = 0;
+      for (const nid of availableNodes) {
+        const [[cntRow]] = await connections.get(nid).query(
+          `SELECT COUNT(*) AS total FROM payments ${whereClause}`,
+          params
+        );
+        total += Number(cntRow.total);
+      }
 
-    combined.sort((a, b) => a.payment_id - b.payment_id);
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const page = Math.min(requestedPage, totalPages);
+      const offset = (page - 1) * limit;
+      const combined = [];
+      for (const nid of availableNodes) {
+        const [rows] = await connections.get(nid).query(
+          `SELECT payment_id, customer_id, amount, payment_date, staff_id
+           FROM payments ${whereClause}
+           ORDER BY payment_id ASC
+           LIMIT ?`,
+          [...params, offset + limit]
+        );
+        combined.push(...rows.map(normalizePayment));
+      }
 
-    res.json({
-      data: combined.slice(offset, offset + limit),
-      total,
-      page,
-      totalPages,
-      limit
+      combined.sort((a, b) => a.payment_id - b.payment_id);
+      return {
+        data: combined.slice(offset, offset + limit),
+        total,
+        page,
+        totalPages,
+        limit
+      };
     });
+    res.json(result);
   } catch (err) {
     console.error('GET /api/payments error:', err);
     res.status(500).json({ error: err.message });
@@ -584,7 +627,10 @@ router.post('/simulate/concurrency', async (req, res) => {
     // Read final state across all 3 nodes to prove consistency
     const readVal = async (nid) => {
       if (nid !== 1 && nid !== shard) return 'N/A';
-      const [rows] = await getPool(nid).query('SELECT amount FROM payments WHERE payment_id = ?', [paymentId]);
+      const [rows] = await withTransaction(
+        nid,
+        (conn) => conn.query('SELECT amount FROM payments WHERE payment_id = ?', [paymentId])
+      );
       return rows.length ? `$${Number(rows[0].amount).toFixed(2)}` : 'DELETED';
     };
 
@@ -618,36 +664,35 @@ router.post('/nodes/:nodeId/toggle', (req, res) => {
 
 router.get('/replication-log', async (req, res) => {
   try {
-    await initLogTables();
-    const allLogs = [];
-    for (const nid of [1, 2, 3]) {
-      if (!(await isNodeReachable(nid))) continue;
-      const [rows] = await getPool(nid).query(
-        `SELECT log_id, origin_node, target_node, operation, payment_id, customer_id, amount, payment_date, staff_id, status, created_at
-         FROM replication_log
-         ORDER BY created_at DESC, log_id DESC
-         LIMIT 100`
-      );
-      rows.forEach((r) => {
-        allLogs.push({
-          log_id: r.log_id,
-          created_at: formatDate(r.created_at),
-          origin_node: r.origin_node,
-          target_node: r.target_node,
-          operation: r.operation,
-          payment_id: r.payment_id,
-          payload: {
-            customer_id: r.customer_id,
-            amount: r.amount != null ? Number(r.amount) : null,
-            payment_date: formatDate(r.payment_date),
-            staff_id: r.staff_id
-          },
-          status: r.status
-        });
-      });
+    if (!(await isNodeReachable(1))) {
+      return res.status(503).json({ error: 'Primary Node 1 is offline.' });
     }
-    allLogs.sort((a, b) => (b.created_at > a.created_at ? 1 : -1));
-    res.json(allLogs);
+    const [rows] = await withTransaction(
+      1,
+      (conn) => conn.query(
+        `SELECT log_id, affected_payment, operation, old_data, new_data, replication_status, time_of_trans
+         FROM trans_logs
+         ORDER BY time_of_trans DESC, log_id DESC
+         LIMIT 100`
+      )
+    );
+    res.json(rows.map((row) => {
+      const oldData = typeof row.old_data === 'string' ? JSON.parse(row.old_data) : row.old_data;
+      const newData = typeof row.new_data === 'string' ? JSON.parse(row.new_data) : row.new_data;
+      const payload = row.operation === 'DELETE' ? oldData : newData;
+      return {
+        log_id: row.log_id,
+        created_at: formatDate(row.time_of_trans),
+        origin_node: 1,
+        target_node: payload.customer_id ? shardForCustomer(payload.customer_id) : null,
+        operation: row.operation,
+        payment_id: row.affected_payment,
+        payload,
+        old_data: oldData,
+        new_data: newData,
+        status: row.replication_status
+      };
+    }));
   } catch (err) {
     console.error('GET /api/replication-log error:', err);
     res.status(500).json({ error: err.message });
@@ -656,32 +701,46 @@ router.get('/replication-log', async (req, res) => {
 
 router.post('/nodes/recover', async (req, res) => {
   try {
-    await initLogTables();
-    let replayedCount = 0;
-
-    for (const originId of [1, 2, 3]) {
-      if (!(await isNodeReachable(originId))) continue;
-      const [pending] = await getPool(originId).query(
-        `SELECT * FROM replication_log WHERE status = 'PENDING' ORDER BY log_id ASC`
+    if (!(await isNodeReachable(1))) {
+      return res.status(503).json({ error: 'Primary Node 1 is offline; pending transactions cannot be read.' });
+    }
+    const replayedCount = await withTransaction(1, async (conn) => {
+      let replayed = 0;
+      const [pending] = await conn.query(
+        `SELECT log_id, affected_payment, operation, old_data, new_data
+         FROM trans_logs
+         WHERE replication_status = 'PENDING' AND operation IN ('INSERT', 'UPDATE', 'DELETE')
+         ORDER BY log_id ASC
+         FOR UPDATE`
       );
 
       for (const entry of pending) {
-        if (!(await isNodeReachable(entry.target_node))) continue;
-        await applyOpToNode(entry.target_node, entry.operation, {
-          payment_id: entry.payment_id,
-          customer_id: entry.customer_id,
-          amount: entry.amount != null ? Number(entry.amount) : null,
-          payment_date: entry.payment_date,
-          staff_id: entry.staff_id
-        });
-        await getPool(originId).query(
-          `UPDATE replication_log SET status = 'APPLIED', applied_at = NOW() WHERE log_id = ?`,
+        const oldData = typeof entry.old_data === 'string' ? JSON.parse(entry.old_data) : entry.old_data;
+        const newData = typeof entry.new_data === 'string' ? JSON.parse(entry.new_data) : entry.new_data;
+        const paymentData = entry.operation === 'DELETE' ? oldData : newData;
+        if (!paymentData || !paymentData.customer_id) {
+          throw new Error(`Pending trans_logs row ${entry.log_id} has no customer_id in its data.`);
+        }
+
+        const targetNode = shardForCustomer(paymentData.customer_id);
+        if (!(await isNodeReachable(targetNode))) continue;
+
+        await applyOpToNode(targetNode, entry.operation, {
+          payment_id: Number(entry.affected_payment),
+          customer_id: Number(paymentData.customer_id),
+          amount: paymentData.amount != null ? Number(paymentData.amount) : null,
+          payment_date: paymentData.payment_date,
+          staff_id: paymentData.staff_id != null ? Number(paymentData.staff_id) : null
+        }, 'REPEATABLE READ', 'DONE');
+        await conn.query(
+          "UPDATE trans_logs SET replication_status = 'COMPLETE' WHERE log_id = ?",
           [entry.log_id]
         );
-        replayedCount += 1;
+        replayed += 1;
       }
-    }
 
+      return replayed;
+    });
     res.json({ replayedCount });
   } catch (err) {
     console.error('POST /api/nodes/recover error:', err);
