@@ -1,11 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const connectionPool = require('../config/connectionPool');
-
-const CUST_CUTOFF = 485;
+const { shardForCustomer, formatDate, normalizePayment } = require('../services/payment_helpers');
 const HOST_NODE_ID = Number(process.env.NODE_ID) || 1;
 
-// Simulated node availability flags (for Step 4 crash/recovery demos)
 const nodeOnline = {
   1: true,
   2: true,
@@ -18,10 +16,6 @@ const VALID_ISOLATIONS = new Set([
   'REPEATABLE READ',
   'SERIALIZABLE'
 ]);
-
-function shardForCustomer(customerId) {
-  return Number(customerId) <= CUST_CUTOFF ? 2 : 3;
-}
 
 function getPool(nodeId) {
   return connectionPool.getPool(`pool${nodeId}`).promise();
@@ -72,25 +66,6 @@ async function withTransactions(nodeIds, operation) {
   }
 }
 
-function formatDate(val) {
-  if (!val) return '';
-  if (typeof val === 'string') return val.replace('T', ' ').slice(0, 19);
-  const d = new Date(val);
-  if (Number.isNaN(d.getTime())) return String(val);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
-function normalizePayment(row) {
-  return {
-    payment_id: Number(row.payment_id),
-    customer_id: Number(row.customer_id),
-    amount: Number(row.amount),
-    payment_date: formatDate(row.payment_date),
-    staff_id: Number(row.staff_id)
-  };
-}
-
 async function isNodeReachable(nodeId) {
   if (!nodeOnline[nodeId]) return false;
   try {
@@ -111,6 +86,7 @@ async function markTransLogComplete(logId) {
   );
 }
 
+// this function applies an operation (INSERT, UPDATE, DELETE) to a specific node's payments table
 async function applyOpToNode(
   nodeId,
   operation,
@@ -318,7 +294,7 @@ router.get('/payments', async (req, res) => {
 
     const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
-    // Transparently serve from Central Node 1 if up, else fail over to Node 2 + Node 3
+    //Read from primary Node 1 if up, else fail over to Node 2 + Node 3
     if (await isNodeReachable(1)) {
       const result = await withTransaction(1, async (conn) => {
         const [[{ total }]] = await conn.query(
