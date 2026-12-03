@@ -20,7 +20,7 @@ function nodeConfig(n, defaults) {
 
     // Database credentials.
     user: process.env[prefix + 'USER'] || 'root',
-    password: process.env[prefix + 'PASSWORD'] ?? process.env.DB_PASSWORD ?? '',
+    password: process.env[prefix + 'PASSWORD'] ?? process.env.DB_PASSWORD ?? 'yehey123',
 
     // Database name.
     database: process.env[prefix + 'DATABASE'] || defaults.database,

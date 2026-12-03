@@ -122,31 +122,6 @@ body {
   display: inline-block;
 }
 
-.mode-toggle {
-  display: inline-flex;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  padding: 2px;
-  border-radius: var(--radius);
-}
-
-.mode-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  padding: 4px 9px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.mode-btn.active {
-  background: var(--green);
-  color: #FFFFFF;
-}
-
 /* Tabs */
 .detail-tabs {
   display: flex;
