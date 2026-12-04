@@ -8,7 +8,9 @@
     page: 1,
     limit: 100,
     selectedConcCase: 1,
-    cachedRows: []
+    cachedRows: [],
+    maintenanceActive: false,
+    lastSyncCompletedAt: null
   };
 
   const $ = (id) => document.getElementById(id);
@@ -26,6 +28,70 @@
     setTimeout(() => el.remove(), 3800);
   }
 
+  function setMaintenanceMode(active, message) {
+    if (state.maintenanceActive === active) {
+      if (active) $('maintenanceBanner').textContent = message || 'System maintenance is in progress.';
+      return;
+    }
+
+    state.maintenanceActive = active;
+    const banner = $('maintenanceBanner');
+    banner.hidden = !active;
+    banner.textContent = active
+      ? message || 'System maintenance is in progress while database nodes synchronize.'
+      : '';
+
+    if (active) {
+      document.querySelectorAll('button, input, select').forEach((control) => {
+        control.dataset.disabledBeforeMaintenance = String(control.disabled);
+        control.disabled = true;
+      });
+      document.querySelectorAll('.modal-backdrop').forEach((modal) => {
+        modal.hidden = true;
+      });
+      state.cachedRows = [];
+      $('paymentsTableBody').innerHTML = `
+        <tr><td colspan="6" style="text-align:center; padding: 30px; color: var(--text-muted);">
+          Payments are temporarily hidden during system maintenance.
+        </td></tr>`;
+      $('recordSummary').textContent = 'System maintenance in progress';
+      $('tableCountText').textContent = 'Rows hidden during synchronization';
+      $('pageIndicator').textContent = '—';
+    } else {
+      document.querySelectorAll('[data-disabled-before-maintenance]').forEach((control) => {
+        control.disabled = control.dataset.disabledBeforeMaintenance === 'true';
+        delete control.dataset.disabledBeforeMaintenance;
+      });
+    }
+  }
+
+  function applyMaintenanceStatus(maintenance = {}) {
+    const active = Boolean(maintenance.active);
+    if (
+      active &&
+      maintenance.startedAt &&
+      state.lastSyncCompletedAt &&
+      Date.parse(state.lastSyncCompletedAt) >= Date.parse(maintenance.startedAt)
+    ) {
+      return;
+    }
+
+    const wasActive = state.maintenanceActive;
+    setMaintenanceMode(active, maintenance.message);
+
+    if (wasActive && !active) {
+      if (
+        maintenance.completedAt &&
+        maintenance.completedAt !== state.lastSyncCompletedAt
+      ) {
+        showToast('Sync is complete. New transactions will use primary Node 1.', 'success');
+      } else if (maintenance.error) {
+        showToast('Synchronization stopped before completion.', 'error');
+      }
+    }
+    if (maintenance.completedAt) state.lastSyncCompletedAt = maintenance.completedAt;
+  }
+
   function switchTab(tabName) {
     state.activeTab = tabName;
     document.querySelectorAll('.detail-tab').forEach((btn) => {
@@ -41,11 +107,18 @@
     });
   }
 
-  async function refreshStatus() {
+  async function refreshStatus({ silent = false } = {}) {
     try {
       const status = await api.getStatus();
+      applyMaintenanceStatus(status.maintenance);
       const badge = $('globalConsistencyBadge');
       const text = $('consistencyText');
+
+      if (state.maintenanceActive) {
+        badge.className = 'consistency-pill drift';
+        text.textContent = 'Maintenance';
+        return true;
+      }
 
       if (status.consistent) {
         badge.className = 'consistency-pill synced';
@@ -58,14 +131,15 @@
     } catch (err) {
       const badge = $('globalConsistencyBadge');
       badge.className = 'consistency-pill drift';
-      $('consistencyText').textContent = 'Offline';
-      showToast(err.message || 'Database API unreachable.', 'error');
+      $('consistencyText').textContent = state.maintenanceActive ? 'Maintenance' : 'Offline';
+      if (!silent) showToast(err.message || 'Database API unreachable.', 'error');
       return false;
     }
   }
 
   async function refreshPayments() {
     const tbody = $('paymentsTableBody');
+    if (state.maintenanceActive) return;
 
     try {
       const res = await api.getPayments({
@@ -74,6 +148,8 @@
         page: state.page,
         limit: state.limit
       });
+
+      if (state.maintenanceActive) return;
 
       state.page = res.page;
       state.cachedRows = res.data;
@@ -114,6 +190,10 @@
       $('prevPageBtn').disabled = res.page <= 1;
       $('nextPageBtn').disabled = res.page >= res.totalPages;
     } catch (err) {
+      if (err.maintenance) {
+        applyMaintenanceStatus({ active: true, message: err.message });
+        return;
+      }
       tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding: 32px; color: var(--err);"></td></tr>';
       tbody.querySelector('td').textContent = err.message;
       $('tableCountText').textContent = 'Error loading rows';
@@ -134,7 +214,7 @@
       tbody.innerHTML = logs
         .map((l) => {
           const pill =
-            l.status === 'APPLIED'
+            l.status === 'APPLIED' || l.status === 'COMPLETE'
               ? `<span class="status-badge online"><span class="dot"></span>Applied</span>`
               : `<span class="status-badge pending"><span class="dot"></span>Pending</span>`;
           const payload =
@@ -163,8 +243,22 @@
   async function refreshAll() {
     const ok = await refreshStatus();
     if (!ok) return;
+    if (state.maintenanceActive) return;
     await refreshPayments();
     await refreshReplicationLog();
+  }
+
+  async function pollMaintenanceStatus() {
+    try {
+      const wasActive = state.maintenanceActive;
+      const maintenance = await api.getMaintenance();
+      applyMaintenanceStatus(maintenance);
+      if (wasActive && !state.maintenanceActive) {
+        await refreshAll();
+      }
+    } catch (err) {
+      console.error('Failed to check maintenance status:', err);
+    }
   }
 
   // Concurrency Runner
@@ -437,4 +531,5 @@
 
   bindEvents();
   refreshAll();
+  window.setInterval(pollMaintenanceStatus, 1500);
 })();

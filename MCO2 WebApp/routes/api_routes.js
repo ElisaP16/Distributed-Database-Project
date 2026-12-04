@@ -2,13 +2,9 @@ const express = require('express');
 const router = express.Router();
 const connectionPool = require('../config/connectionPool');
 const { shardForCustomer, formatDate, normalizePayment } = require('../services/payment_helpers');
+const { nodeConnectionMonitor } = require('../services/nodeConnectionMonitor');
+const sharedCoordinator = require('../services/sharedCoordinator');
 const HOST_NODE_ID = Number(process.env.NODE_ID) || 1;
-
-const nodeOnline = {
-  1: true,
-  2: true,
-  3: true
-};
 
 const VALID_ISOLATIONS = new Set([
   'READ UNCOMMITTED',
@@ -67,13 +63,36 @@ async function withTransactions(nodeIds, operation) {
 }
 
 async function isNodeReachable(nodeId) {
-  if (!nodeOnline[nodeId]) return false;
-  try {
-    await getPool(nodeId).query('SELECT 1');
-    return true;
-  } catch {
-    return false;
+  if (await sharedCoordinator.getSimulatedNodeDownAt(nodeId)) return false;
+  return nodeConnectionMonitor.isOnline(nodeId);
+}
+
+async function getNodeDownSince(nodeId) {
+  const simulatedDownAt = await sharedCoordinator.getSimulatedNodeDownAt(nodeId);
+  return simulatedDownAt || nodeConnectionMonitor.getDownSince(nodeId);
+}
+
+async function getPrimaryDownAt() {
+  return getNodeDownSince(1);
+}
+
+function toSqlTimestamp(isoTimestamp) {
+  const parsed = new Date(isoTimestamp);
+  if (Number.isNaN(parsed.getTime())) throw new Error('Invalid primary outage timestamp.');
+  return parsed.toISOString().slice(0, 23).replace('T', ' ');
+}
+
+function failoverPaymentId(shardNodeId, shardLogId) {
+  const logId = Number(shardLogId);
+  if (
+    ![2, 3].includes(shardNodeId) ||
+    !Number.isSafeInteger(logId) ||
+    logId < 1 ||
+    logId > 1073741823
+  ) {
+    throw new Error('Unable to allocate a failover payment ID from the shard log sequence.');
   }
+  return -(2 * logId + (shardNodeId === 3 ? 1 : 0));
 }
 
 async function markTransLogComplete(logId) {
@@ -86,21 +105,55 @@ async function markTransLogComplete(logId) {
   );
 }
 
-// this function applies an operation (INSERT, UPDATE, DELETE) to a specific node's payments table
 async function applyOpToNode(
   nodeId,
   operation,
   payment,
   isolation = 'REPEATABLE READ',
-  replicationStatus = null
+  replicationStatus = null,
+  primaryDownAt = null,
+  recoverySource = null
 ) {
   const conn = await getPool(nodeId).getConnection();
   try {
     await conn.query(`SET TRANSACTION ISOLATION LEVEL ${isolation}`);
     await conn.query('START TRANSACTION;');
 
+    if (recoverySource) {
+      const [[existingRecoveryLog]] = await conn.query(
+        `SELECT log_id FROM trans_logs
+         WHERE source_node_id = ? AND source_log_id = ?`,
+        [recoverySource.nodeId, recoverySource.logId]
+      );
+      if (existingRecoveryLog) {
+        await conn.rollback();
+        return {
+          paymentId: Number(payment.payment_id),
+          logId: existingRecoveryLog.log_id,
+          alreadyApplied: true
+        };
+      }
+    }
+
     let insertId = payment.payment_id || null;
     let oldData = {};
+    let reservedLogId = null;
+
+    if (
+      operation === 'INSERT' &&
+      !payment.payment_id &&
+      replicationStatus === 'PENDING' &&
+      primaryDownAt
+    ) {
+      const [reservation] = await conn.query(
+        `INSERT INTO trans_logs
+          (affected_payment, operation, old_data, new_data, time_of_trans, replication_status, primary_down_at)
+         VALUES (0, 'INSERT', '{}', '{}', NOW(), ?, ?)`,
+        [replicationStatus, toSqlTimestamp(primaryDownAt)]
+      );
+      reservedLogId = reservation.insertId;
+      insertId = failoverPaymentId(nodeId, reservedLogId);
+    }
 
     if (payment.payment_id) {
       const [existingRows] = await conn.query(
@@ -111,14 +164,24 @@ async function applyOpToNode(
       if (existingRows.length) oldData = normalizePayment(existingRows[0]);
     }
 
+    if (
+      replicationStatus === 'PENDING' &&
+      operation !== 'INSERT' &&
+      !Object.keys(oldData).length
+    ) {
+      throw new Error(`Payment ${payment.payment_id} was not found on node ${nodeId}.`);
+    }
+
     if (operation === 'INSERT') {
-      if (payment.payment_id) {
+      if (insertId) {
+        const duplicateClause = reservedLogId
+          ? ''
+          : `ON DUPLICATE KEY UPDATE amount = VALUES(amount), payment_date = VALUES(payment_date), staff_id = VALUES(staff_id)`;
         await conn.query(
           `INSERT INTO payments (payment_id, customer_id, amount, payment_date, staff_id)
-           VALUES (?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE amount = VALUES(amount), payment_date = VALUES(payment_date), staff_id = VALUES(staff_id)`,
+           VALUES (?, ?, ?, ?, ?) ${duplicateClause}`,
           [
-            payment.payment_id,
+            insertId,
             payment.customer_id,
             payment.amount,
             formatDate(payment.payment_date),
@@ -126,12 +189,12 @@ async function applyOpToNode(
           ]
         );
       } else {
-        const [res] = await conn.query(
+        const [result] = await conn.query(
           `INSERT INTO payments (customer_id, amount, payment_date, staff_id)
            VALUES (?, ?, ?, ?)`,
           [payment.customer_id, payment.amount, formatDate(payment.payment_date), payment.staff_id]
         );
-        insertId = res.insertId;
+        insertId = result.insertId;
       }
     } else if (operation === 'UPDATE') {
       await conn.query(
@@ -153,14 +216,52 @@ async function applyOpToNode(
     }
 
     let logId = null;
-    if (replicationStatus && insertId && (Object.keys(oldData).length || Object.keys(newData).length)) {
-      const [logResult] = await conn.query(
-        `INSERT INTO trans_logs
-          (affected_payment, operation, old_data, new_data, time_of_trans, replication_status)
-         VALUES (?, ?, ?, ?, NOW(), ?)`,
-        [insertId, operation, JSON.stringify(oldData), JSON.stringify(newData), replicationStatus]
-      );
-      logId = logResult.insertId;
+    if (reservedLogId && !Object.keys(newData).length) {
+      throw new Error(`Failed to verify failover payment ${insertId} on node ${nodeId}.`);
+    }
+
+    const logOldData = recoverySource ? recoverySource.oldData : oldData;
+    const logNewData = recoverySource ? recoverySource.newData : newData;
+    if (replicationStatus && insertId && (Object.keys(logOldData).length || Object.keys(logNewData).length)) {
+      const downAtValue = recoverySource
+        ? recoverySource.primaryDownAt
+        : (primaryDownAt ? toSqlTimestamp(primaryDownAt) : null);
+      if (reservedLogId) {
+        await conn.query(
+          `UPDATE trans_logs
+           SET affected_payment = ?, old_data = ?, new_data = ?, time_of_trans = NOW(),
+               replication_status = ?, primary_down_at = ?
+           WHERE log_id = ?`,
+          [
+            insertId,
+            JSON.stringify(oldData),
+            JSON.stringify(newData),
+            replicationStatus,
+            downAtValue,
+            reservedLogId
+          ]
+        );
+        logId = reservedLogId;
+      } else {
+        const [logResult] = await conn.query(
+          `INSERT INTO trans_logs
+            (affected_payment, operation, old_data, new_data, time_of_trans, replication_status,
+             primary_down_at, source_node_id, source_log_id)
+           VALUES (?, ?, ?, ?, COALESCE(?, NOW()), ?, ?, ?, ?)`,
+          [
+            insertId,
+            recoverySource ? recoverySource.operation : operation,
+            JSON.stringify(logOldData),
+            JSON.stringify(logNewData),
+            recoverySource ? recoverySource.timeOfTrans : null,
+            replicationStatus,
+            downAtValue,
+            recoverySource ? recoverySource.nodeId : null,
+            recoverySource ? recoverySource.logId : null
+          ]
+        );
+        logId = logResult.insertId;
+      }
     }
 
     await conn.query('COMMIT;');
@@ -174,10 +275,10 @@ async function applyOpToNode(
 }
 
 async function findPaymentAnyNode(paymentId) {
-  for (const nid of [1, 2, 3]) {
-    if (!(await isNodeReachable(nid))) continue;
+  for (const nodeId of [1, 2, 3]) {
+    if (!(await isNodeReachable(nodeId))) continue;
     const [rows] = await withTransaction(
-      nid,
+      nodeId,
       (conn) => conn.query(
         'SELECT payment_id, customer_id, amount, payment_date, staff_id FROM payments WHERE payment_id = ?',
         [paymentId]
@@ -191,7 +292,30 @@ async function findPaymentAnyNode(paymentId) {
 async function executeDistributedWrite(operation, payment) {
   const shardNode = shardForCustomer(payment.customer_id);
   if (!(await isNodeReachable(1))) {
-    throw new Error('Primary Node 1 is offline. Write aborted.');
+    const primaryDownAt = await getPrimaryDownAt();
+    if (!primaryDownAt) {
+      throw new Error('Primary Node 1 is offline, but its detected outage timestamp is unavailable.');
+    }
+    if (!(await isNodeReachable(shardNode))) {
+      throw new Error(`Primary Node 1 and shard Node ${shardNode} are offline. Write aborted.`);
+    }
+
+    const shardResult = await applyOpToNode(
+      shardNode,
+      operation,
+      payment,
+      'REPEATABLE READ',
+      'PENDING',
+      primaryDownAt
+    );
+    const finalPayment = { ...payment, payment_id: shardResult.paymentId };
+    return {
+      record: finalPayment,
+      executedOn: shardNode,
+      replicatedTo: null,
+      queuedFor: 1,
+      primaryDownAt
+    };
   }
 
   const primaryResult = await applyOpToNode(1, operation, payment, 'REPEATABLE READ', 'PENDING');
@@ -212,15 +336,77 @@ async function executeDistributedWrite(operation, payment) {
     queuedFor = shardNode;
   }
 
-  return {
-    record: finalPayment,
-    executedOn: 1,
-    replicatedTo,
-    queuedFor
-  };
+  return { record: finalPayment, executedOn: 1, replicatedTo, queuedFor };
 }
 
-// ============================================================================
+function maintenanceResponse(res, maintenance) {
+  return res.status(503).json({
+    error: maintenance.message || 'System maintenance is in progress.',
+    maintenance: true
+  });
+}
+
+async function sharedMaintenanceMiddleware(req, res, next) {
+  let releaseLease;
+  try {
+    releaseLease = await sharedCoordinator.acquireProtectedRequest();
+    if (!releaseLease) {
+      return maintenanceResponse(res, await sharedCoordinator.getMaintenanceStatus());
+    }
+  } catch (err) {
+    console.error('Failed to access shared maintenance coordinator:', err);
+    return res.status(503).json({
+      error: 'Shared coordination is unavailable; retry the request.',
+      maintenance: true
+    });
+  }
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    void releaseLease().catch((err) => {
+      console.error('Failed to release shared request lease:', err);
+    });
+  };
+  res.once('finish', release);
+  res.once('close', release);
+  next();
+}
+
+async function waitForActiveWrites(lock) {
+  while (true) {
+    await lock.assertOwned();
+    if (await sharedCoordinator.getActiveRequestCount() === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+router.use(async (req, res, next) => {
+  const path = req.path.toLowerCase();
+  const protectedPath =
+    /^\/payments\/?$/.test(path) ||
+    /^\/payments\/[^/]+\/?$/.test(path) ||
+    path === '/simulate/concurrency' ||
+    /^\/nodes\/\d+\/toggle\/?$/.test(path);
+
+  if (protectedPath) return sharedMaintenanceMiddleware(req, res, next);
+  next();
+});
+
+async function getSyncMaintenanceStatus() {
+  return sharedCoordinator.getMaintenanceStatus();
+}
+
+router.get('/maintenance', async (req, res) => {
+  try {
+    res.json(await getSyncMaintenanceStatus());
+  } catch (err) {
+    console.error('GET /api/maintenance error:', err);
+    res.status(503).json({ error: 'Shared coordination is unavailable.' });
+  }
+});
+
 // GET /api/status — Cluster health, row counts, pending log count
 // ============================================================================
 router.get('/status', async (req, res) => {
@@ -229,38 +415,35 @@ router.get('/status', async (req, res) => {
     const statusMap = { 1: false, 2: false, 3: false };
     let pendingTotal = 0;
 
-    for (const nid of [1, 2, 3]) {
-      const up = await isNodeReachable(nid);
-      statusMap[nid] = up;
-      if (up) {
-        const nodeCounts = await withTransaction(nid, async (conn) => {
-          const [[cntRow]] = await conn.query('SELECT COUNT(*) AS cnt FROM payments');
-          let pending = 0;
-          if (nid === 1) {
-            const [[pendRow]] = await conn.query(
-              "SELECT COUNT(*) AS cnt FROM trans_logs WHERE replication_status = 'PENDING'"
-            );
-            pending = Number(pendRow.cnt);
-          }
-          return { count: Number(cntRow.cnt), pending };
-        });
-        counts[nid] = nodeCounts.count;
-        pendingTotal += nodeCounts.pending;
-      }
+    for (const nodeId of [1, 2, 3]) {
+      const online = await isNodeReachable(nodeId);
+      statusMap[nodeId] = online;
+      if (!online) continue;
+
+      const nodeCounts = await withTransaction(nodeId, async (conn) => {
+        const [[countRow]] = await conn.query('SELECT COUNT(*) AS cnt FROM payments');
+        const pendingQuery = nodeId === 1
+          ? "SELECT COUNT(*) AS cnt FROM trans_logs WHERE replication_status = 'PENDING'"
+          : `SELECT COUNT(*) AS cnt FROM trans_logs
+             WHERE replication_status = 'PENDING' AND primary_down_at IS NOT NULL`;
+        const [[pendingRow]] = await conn.query(pendingQuery);
+        return { count: Number(countRow.cnt), pending: Number(pendingRow.cnt) };
+      });
+      counts[nodeId] = nodeCounts.count;
+      pendingTotal += nodeCounts.pending;
     }
 
     const allUp = statusMap[1] && statusMap[2] && statusMap[3];
-    const consistent = allUp && counts[1] === counts[2] + counts[3] && pendingTotal === 0;
-
     res.json({
       hostNode: HOST_NODE_ID,
-      consistent,
+      consistent: allUp && counts[1] === counts[2] + counts[3] && pendingTotal === 0,
       pendingTotal,
       totalRows: counts[1],
+      maintenance: await getSyncMaintenanceStatus(),
       nodes: {
-        1: { online: statusMap[1], count: counts[1] },
-        2: { online: statusMap[2], count: counts[2] },
-        3: { online: statusMap[3], count: counts[3] }
+        1: { online: statusMap[1], count: counts[1], downSince: await getNodeDownSince(1) },
+        2: { online: statusMap[2], count: counts[2], downSince: await getNodeDownSince(2) },
+        3: { online: statusMap[3], count: counts[3], downSince: await getNodeDownSince(3) }
       }
     });
   } catch (err) {
@@ -281,22 +464,19 @@ router.get('/payments', async (req, res) => {
 
     const where = [];
     const params = [];
-
     if (search) {
       const cleaned = search.replace(/^#/, '');
-      if (/^\d+$/.test(cleaned)) {
+      if (/^-?\d+$/.test(cleaned)) {
         where.push('payment_id = ?');
         params.push(Number(cleaned));
       } else {
         where.push('1 = 0');
       }
     }
-
     if (staff !== 'all' && /^\d+$/.test(staff)) {
       where.push('staff_id = ?');
       params.push(Number(staff));
     }
-
     const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
     //Read from primary Node 1 if up, else fail over to Node 2 + Node 3
@@ -316,45 +496,35 @@ router.get('/payments', async (req, res) => {
            LIMIT ? OFFSET ?`,
           [...params, limit, offset]
         );
-
-        return {
-          data: rows.map(normalizePayment),
-          total: Number(total),
-          page,
-          totalPages,
-          limit
-        };
+        return { data: rows.map(normalizePayment), total: Number(total), page, totalPages, limit };
       });
-
       return res.json(result);
     }
 
-    // Failover read from surviving branch nodes
     const availableNodes = [];
-    for (const nid of [2, 3]) {
-      if (await isNodeReachable(nid)) availableNodes.push(nid);
+    for (const nodeId of [2, 3]) {
+      if (await isNodeReachable(nodeId)) availableNodes.push(nodeId);
     }
-
     if (availableNodes.length === 0) {
       return res.status(503).json({ error: 'All database nodes are currently offline.' });
     }
 
     const result = await withTransactions(availableNodes, async (connections) => {
       let total = 0;
-      for (const nid of availableNodes) {
-        const [[cntRow]] = await connections.get(nid).query(
+      for (const nodeId of availableNodes) {
+        const [[countRow]] = await connections.get(nodeId).query(
           `SELECT COUNT(*) AS total FROM payments ${whereClause}`,
           params
         );
-        total += Number(cntRow.total);
+        total += Number(countRow.total);
       }
 
       const totalPages = Math.max(1, Math.ceil(total / limit));
       const page = Math.min(requestedPage, totalPages);
       const offset = (page - 1) * limit;
       const combined = [];
-      for (const nid of availableNodes) {
-        const [rows] = await connections.get(nid).query(
+      for (const nodeId of availableNodes) {
+        const [rows] = await connections.get(nodeId).query(
           `SELECT payment_id, customer_id, amount, payment_date, staff_id
            FROM payments ${whereClause}
            ORDER BY payment_id ASC
@@ -363,15 +533,8 @@ router.get('/payments', async (req, res) => {
         );
         combined.push(...rows.map(normalizePayment));
       }
-
       combined.sort((a, b) => a.payment_id - b.payment_id);
-      return {
-        data: combined.slice(offset, offset + limit),
-        total,
-        page,
-        totalPages,
-        limit
-      };
+      return { data: combined.slice(offset, offset + limit), total, page, totalPages, limit };
     });
     res.json(result);
   } catch (err) {
@@ -632,45 +795,72 @@ router.post('/simulate/concurrency', async (req, res) => {
 });
 
 // ============================================================================
-// Step 4 — Node Toggle, Replication Log, Recovery Replay
+// Step 4 — Node Toggle, Replication Log, Recovery Sync up
 // ============================================================================
-router.post('/nodes/:nodeId/toggle', (req, res) => {
+router.post('/nodes/:nodeId/toggle', async (req, res) => {
   const nid = Number(req.params.nodeId);
   if (![1, 2, 3].includes(nid)) {
     return res.status(400).json({ error: 'Invalid nodeId (must be 1, 2, or 3).' });
   }
-  nodeOnline[nid] = Boolean(req.body.online);
-  res.json({ nodeId: nid, online: nodeOnline[nid] });
+  const wasSimulatedOffline = Boolean(await sharedCoordinator.getSimulatedNodeDownAt(nid));
+  if (req.body.online) {
+    await sharedCoordinator.setSimulatedNodeDownAt(nid, null);
+    if (wasSimulatedOffline) {
+      schedulePendingRecovery({ nodeId: nid, recovered: true });
+    }
+  } else {
+    if (!wasSimulatedOffline) {
+      await sharedCoordinator.setSimulatedNodeDownAt(nid, new Date().toISOString());
+    }
+  }
+  const online = !(await sharedCoordinator.getSimulatedNodeDownAt(nid));
+  res.json({ nodeId: nid, online, simulated: true });
 });
 
 router.get('/replication-log', async (req, res) => {
   try {
-    if (!(await isNodeReachable(1))) {
-      return res.status(503).json({ error: 'Primary Node 1 is offline.' });
+    const entries = [];
+    let reachableNodes = 0;
+    for (const sourceNode of [1, 2, 3]) {
+      if (!(await isNodeReachable(sourceNode))) continue;
+      reachableNodes += 1;
+      const outageLogFilter = sourceNode === 1 ? '' : 'WHERE primary_down_at IS NOT NULL';
+      const [rows] = await withTransaction(
+        sourceNode,
+        (conn) => conn.query(
+          `SELECT log_id, affected_payment, operation, old_data, new_data,
+                  replication_status, time_of_trans,
+                  CAST(primary_down_at AS CHAR) AS primary_down_at
+           FROM trans_logs
+           ${outageLogFilter}
+           ORDER BY time_of_trans DESC, log_id DESC
+           LIMIT 100`
+        )
+      );
+      entries.push(...rows.map((row) => ({ row, sourceNode })));
     }
-    const [rows] = await withTransaction(
-      1,
-      (conn) => conn.query(
-        `SELECT log_id, affected_payment, operation, old_data, new_data, replication_status, time_of_trans
-         FROM trans_logs
-         ORDER BY time_of_trans DESC, log_id DESC
-         LIMIT 100`
-      )
-    );
-    res.json(rows.map((row) => {
+    if (reachableNodes === 0) {
+      return res.status(503).json({ error: 'All database nodes are currently offline.' });
+    }
+
+    entries.sort((a, b) => new Date(b.row.time_of_trans) - new Date(a.row.time_of_trans));
+    res.json(entries.slice(0, 100).map(({ row, sourceNode }) => {
       const oldData = typeof row.old_data === 'string' ? JSON.parse(row.old_data) : row.old_data;
       const newData = typeof row.new_data === 'string' ? JSON.parse(row.new_data) : row.new_data;
       const payload = row.operation === 'DELETE' ? oldData : newData;
       return {
         log_id: row.log_id,
         created_at: formatDate(row.time_of_trans),
-        origin_node: 1,
-        target_node: payload.customer_id ? shardForCustomer(payload.customer_id) : null,
+        origin_node: sourceNode,
+        target_node: sourceNode === 1
+          ? (payload.customer_id ? shardForCustomer(payload.customer_id) : null)
+          : 1,
         operation: row.operation,
         payment_id: row.affected_payment,
         payload,
         old_data: oldData,
         new_data: newData,
+        primary_down_at: row.primary_down_at,
         status: row.replication_status
       };
     }));
@@ -680,48 +870,422 @@ router.get('/replication-log', async (req, res) => {
   }
 });
 
-router.post('/nodes/recover', async (req, res) => {
+//FOR TESTING: timing how long it takes to sync up
+async function timeSyncup(label, operation) {
+  console.time(label);
   try {
-    if (!(await isNodeReachable(1))) {
-      return res.status(503).json({ error: 'Primary Node 1 is offline; pending transactions cannot be read.' });
-    }
-    const replayedCount = await withTransaction(1, async (conn) => {
-      let replayed = 0;
-      const [pending] = await conn.query(
-        `SELECT log_id, affected_payment, operation, old_data, new_data
-         FROM trans_logs
-         WHERE replication_status = 'PENDING' AND operation IN ('INSERT', 'UPDATE', 'DELETE')
-         ORDER BY log_id ASC
-         FOR UPDATE`
-      );
+    return await operation();
+  } finally {
+    console.timeEnd(label);
+  }
+}
 
-      for (const entry of pending) {
-        const oldData = typeof entry.old_data === 'string' ? JSON.parse(entry.old_data) : entry.old_data;
-        const newData = typeof entry.new_data === 'string' ? JSON.parse(entry.new_data) : entry.new_data;
-        const paymentData = entry.operation === 'DELETE' ? oldData : newData;
-        if (!paymentData || !paymentData.customer_id) {
-          throw new Error(`Pending trans_logs row ${entry.log_id} has no customer_id in its data.`);
+function parseLogJson(value) {
+  return typeof value === 'string' ? JSON.parse(value) : value;
+}
+
+function canonicalizeLogJson(value) {
+  const parsed = parseLogJson(value);
+  const sortKeys = (current) => {
+    if (Array.isArray(current)) return current.map(sortKeys);
+    if (current && typeof current === 'object') {
+      return Object.keys(current).sort().reduce((result, key) => {
+        result[key] = sortKeys(current[key]);
+        return result;
+      }, {});
+    }
+    return current;
+  };
+  return sortKeys(parsed);
+}
+
+function recoveryLogsMatch(sourceLog, recoveredLog) {
+  return Number(sourceLog.affected_payment) === Number(recoveredLog.affected_payment) &&
+    sourceLog.operation === recoveredLog.operation &&
+    JSON.stringify(canonicalizeLogJson(sourceLog.old_data)) ===
+      JSON.stringify(canonicalizeLogJson(recoveredLog.old_data)) &&
+    JSON.stringify(canonicalizeLogJson(sourceLog.new_data)) ===
+      JSON.stringify(canonicalizeLogJson(recoveredLog.new_data)) &&
+    sourceLog.time_of_trans === recoveredLog.time_of_trans &&
+    sourceLog.primary_down_at === recoveredLog.primary_down_at;
+}
+
+async function performPendingRecovery(lock) {
+  try {
+    for (const nodeId of [1, 2, 3]) {
+      await lock.assertOwned();
+      if (!(await isNodeReachable(nodeId))) return null;
+    }
+
+    const shardLogsToVerify = new Map();
+    let replayedCount = await timeSyncup(
+      'SYNC TIMING: Primary Node 1 -> Fragmented Nodes 2/3',
+      () => withTransaction(1, async (conn) => {
+        let replayed = 0;
+        const [pending] = await conn.query(
+          `SELECT log_id, affected_payment, operation, old_data, new_data
+           FROM trans_logs
+           WHERE replication_status = 'PENDING' AND operation IN ('INSERT', 'UPDATE', 'DELETE')
+           ORDER BY log_id ASC
+           FOR UPDATE`
+        );
+
+        for (const entry of pending) {
+          await lock.assertOwned();
+          const oldData = typeof entry.old_data === 'string' ? JSON.parse(entry.old_data) : entry.old_data;
+          const newData = typeof entry.new_data === 'string' ? JSON.parse(entry.new_data) : entry.new_data;
+          const paymentData = entry.operation === 'DELETE' ? oldData : newData;
+          if (!paymentData || !paymentData.customer_id) {
+            throw new Error(`Pending trans_logs row ${entry.log_id} has no customer_id in its data.`);
+          }
+
+          const targetNode = shardForCustomer(paymentData.customer_id);
+          if (!(await isNodeReachable(targetNode))) continue;
+
+          let targetOperation = entry.operation;
+          if (targetOperation === 'UPDATE') {
+            const [existingRows] = await withTransaction(
+              targetNode,
+              (targetConn) => targetConn.query(
+                'SELECT payment_id FROM payments WHERE payment_id = ?',
+                [entry.affected_payment]
+              )
+            );
+            if (!existingRows.length) targetOperation = 'INSERT';
+          }
+
+          await applyOpToNode(targetNode, targetOperation, {
+            payment_id: Number(entry.affected_payment),
+            customer_id: Number(paymentData.customer_id),
+            amount: paymentData.amount != null ? Number(paymentData.amount) : null,
+            payment_date: paymentData.payment_date,
+            staff_id: paymentData.staff_id != null ? Number(paymentData.staff_id) : null
+          }, 'REPEATABLE READ', 'DONE');
+          await lock.assertOwned();
+          await conn.query(
+            "UPDATE trans_logs SET replication_status = 'COMPLETE' WHERE log_id = ?",
+            [entry.log_id]
+          );
+          replayed += 1;
         }
 
-        const targetNode = shardForCustomer(paymentData.customer_id);
-        if (!(await isNodeReachable(targetNode))) continue;
+        return replayed;
+      })
+    );
 
-        await applyOpToNode(targetNode, entry.operation, {
-          payment_id: Number(entry.affected_payment),
-          customer_id: Number(paymentData.customer_id),
-          amount: paymentData.amount != null ? Number(paymentData.amount) : null,
-          payment_date: paymentData.payment_date,
-          staff_id: paymentData.staff_id != null ? Number(paymentData.staff_id) : null
-        }, 'REPEATABLE READ', 'DONE');
-        await conn.query(
-          "UPDATE trans_logs SET replication_status = 'COMPLETE' WHERE log_id = ?",
-          [entry.log_id]
-        );
-        replayed += 1;
+    replayedCount += await timeSyncup(
+      'SYNC TIMING: Fragmented Nodes 2/3 -> Primary Node 1',
+      async () => {
+        let replayedFromShards = 0;
+        for (const sourceNode of [2, 3]) {
+          await lock.assertOwned();
+          if (!(await isNodeReachable(sourceNode))) continue;
+
+          const pendingFromShard = await withTransaction(sourceNode, async (conn) => {
+            const [rows] = await conn.query(
+              `SELECT log_id, affected_payment, operation, old_data, new_data,
+                      CAST(time_of_trans AS CHAR) AS time_of_trans,
+                      CAST(primary_down_at AS CHAR) AS primary_down_at
+               FROM trans_logs
+               WHERE primary_down_at IS NOT NULL
+                 AND replication_status = 'PENDING'
+                 AND operation IN ('INSERT', 'UPDATE', 'DELETE')
+               ORDER BY log_id ASC`
+            );
+            return rows;
+          });
+          shardLogsToVerify.set(sourceNode, pendingFromShard);
+
+          for (const entry of pendingFromShard) {
+            await lock.assertOwned();
+            const oldData = parseLogJson(entry.old_data);
+            const newData = parseLogJson(entry.new_data);
+            const paymentData = entry.operation === 'DELETE' ? oldData : newData;
+            if (!paymentData || !paymentData.customer_id) {
+              throw new Error(`Pending shard trans_logs row ${entry.log_id} has no customer_id in its data.`);
+            }
+            if (shardForCustomer(paymentData.customer_id) !== sourceNode) {
+              throw new Error(`Pending shard trans_logs row ${entry.log_id} is stored on the wrong shard.`);
+            }
+
+            let replayOperation = entry.operation;
+            if (replayOperation === 'UPDATE') {
+              const [existingRows] = await withTransaction(
+                1,
+                (conn) => conn.query(
+                  'SELECT payment_id FROM payments WHERE payment_id = ?',
+                  [entry.affected_payment]
+                )
+              );
+              if (!existingRows.length) replayOperation = 'INSERT';
+            }
+
+            const recoveryResult = await applyOpToNode(1, replayOperation, {
+              payment_id: Number(entry.affected_payment),
+              customer_id: Number(paymentData.customer_id),
+              amount: paymentData.amount != null ? Number(paymentData.amount) : null,
+              payment_date: paymentData.payment_date,
+              staff_id: paymentData.staff_id != null ? Number(paymentData.staff_id) : null
+            }, 'REPEATABLE READ', 'COMPLETE', null, {
+              nodeId: sourceNode,
+              logId: Number(entry.log_id),
+              operation: entry.operation,
+              oldData,
+              newData,
+              timeOfTrans: entry.time_of_trans,
+              primaryDownAt: entry.primary_down_at
+            });
+            await lock.assertOwned();
+            if (!recoveryResult.alreadyApplied) replayedFromShards += 1;
+          }
+        }
+        return replayedFromShards;
+      }
+    );
+
+    for (const [sourceNode, sourceLogs] of shardLogsToVerify) {
+      if (sourceLogs.length === 0) continue;
+      const sourceLogIds = sourceLogs.map((entry) => Number(entry.log_id));
+      const [currentSourceLogs] = await withTransaction(sourceNode, (conn) =>
+        conn.query(
+          `SELECT log_id, affected_payment, operation, old_data, new_data,
+                  CAST(time_of_trans AS CHAR) AS time_of_trans,
+                  replication_status,
+                  CAST(primary_down_at AS CHAR) AS primary_down_at
+           FROM trans_logs
+           WHERE log_id IN (?)`,
+          [sourceLogIds]
+        )
+      );
+      const [recoveredLogs] = await withTransaction(1, (conn) =>
+        conn.query(
+          `SELECT source_log_id, affected_payment, operation, old_data, new_data,
+                  CAST(time_of_trans AS CHAR) AS time_of_trans,
+                  replication_status,
+                  CAST(primary_down_at AS CHAR) AS primary_down_at
+           FROM trans_logs
+           WHERE source_node_id = ? AND source_log_id IN (?)`,
+          [sourceNode, sourceLogIds]
+        )
+      );
+      const sourceById = new Map(currentSourceLogs.map((entry) => [Number(entry.log_id), entry]));
+      const recoveredById = new Map(recoveredLogs.map((entry) => [Number(entry.source_log_id), entry]));
+
+      for (const logId of sourceLogIds) {
+        const sourceLog = sourceById.get(logId);
+        const recoveredLog = recoveredById.get(logId);
+        if (
+          !sourceLog ||
+          sourceLog.replication_status !== 'PENDING' ||
+          !recoveredLog ||
+          recoveredLog.replication_status !== 'COMPLETE' ||
+          !recoveryLogsMatch(sourceLog, recoveredLog)
+        ) {
+          throw new Error(`Recovery log verification failed for Node ${sourceNode}, trans_logs row ${logId}.`);
+        }
       }
 
-      return replayed;
+      const [updateResult] = await withTransaction(sourceNode, (conn) =>
+        conn.query(
+          `UPDATE trans_logs SET replication_status = 'COMPLETE'
+           WHERE log_id IN (?) AND replication_status = 'PENDING'`,
+          [sourceLogIds]
+        )
+      );
+      if (Number(updateResult.affectedRows) !== sourceLogIds.length) {
+        throw new Error(`Could not mark verified recovery logs complete on Node ${sourceNode}.`);
+      }
+    }
+
+    await lock.assertOwned();
+    const pendingCounts = await Promise.all([1, 2, 3].map(async (nodeId) =>
+      withTransaction(nodeId, async (conn) => {
+        const query = nodeId === 1
+          ? `SELECT COUNT(*) AS pending FROM trans_logs
+             WHERE replication_status = 'PENDING'
+               AND operation IN ('INSERT', 'UPDATE', 'DELETE')`
+          : `SELECT COUNT(*) AS pending FROM trans_logs
+             WHERE primary_down_at IS NOT NULL
+               AND replication_status = 'PENDING'
+               AND operation IN ('INSERT', 'UPDATE', 'DELETE')`;
+        const [[row]] = await conn.query(query);
+        return Number(row.pending);
+      })
+    ));
+    if (pendingCounts.some((count) => count > 0)) {
+      const pendingNodes = pendingCounts
+        .map((count, index) => count > 0 ? `Node ${index + 1} (${count})` : null)
+        .filter(Boolean);
+      throw new Error(`Synchronization left pending transactions on ${pendingNodes.join(', ')}.`);
+    }
+
+    return replayedCount;
+  } catch (err) {
+    throw err;
+  }
+}
+
+let recoveryPromise = null;
+let recoveryRequestedAgain = false;
+let recoveryRetryTimer = null;
+
+async function recoverPendingTransactions() {
+  if (recoveryPromise) {
+    recoveryRequestedAgain = true;
+    return recoveryPromise;
+  }
+
+  recoveryPromise = (async () => {
+    const lock = await sharedCoordinator.acquireRecoveryLock();
+    if (!lock) return { busy: true };
+
+    try {
+      if (!(await isNodeReachable(1))) return null;
+
+      const previousStatus = await getSyncMaintenanceStatus();
+      await sharedCoordinator.setMaintenanceStatus({
+        ...previousStatus,
+        active: true,
+        message: 'System maintenance is in progress while database nodes synchronize.',
+        startedAt: new Date().toISOString(),
+        error: null
+      });
+
+      let replayedTotal = 0;
+      try {
+        await waitForActiveWrites(lock);
+        //TEST: adding intentional delay to sync up
+        await new Promise((resolve) => setTimeout(resolve, 10000));
+        do {
+          await lock.assertOwned();
+          recoveryRequestedAgain = false;
+          const replayed = await performPendingRecovery(lock);
+          if (replayed === null) {
+            if (!(await isNodeReachable(1))) {
+              const status = await getSyncMaintenanceStatus();
+              await sharedCoordinator.setMaintenanceStatus({
+                ...status,
+                active: false,
+                message: null,
+                error: 'Primary Node 1 went offline during synchronization.'
+              });
+            }
+            return null;
+          }
+          replayedTotal += replayed;
+        } while (recoveryRequestedAgain);
+
+        await lock.assertOwned();
+        if (recoveryRetryTimer) {
+          clearTimeout(recoveryRetryTimer);
+          recoveryRetryTimer = null;
+        }
+        await sharedCoordinator.setMaintenanceStatus({
+          active: false,
+          message: null,
+          startedAt: null,
+          completedAt: new Date().toISOString(),
+          error: null
+        });
+        return replayedTotal;
+      } catch (err) {
+        const status = await getSyncMaintenanceStatus();
+        await sharedCoordinator.setMaintenanceStatus({
+          ...status,
+          error: err.message,
+          message: 'System maintenance is in progress; synchronization will retry.'
+        });
+        throw err;
+      }
+    } finally {
+      try {
+        await lock.release();
+      } catch (err) {
+        console.error('Failed to release shared recovery lock:', err);
+      }
+    }
+  })();
+
+  try {
+    return await recoveryPromise;
+  } finally {
+    recoveryPromise = null;
+  }
+}
+
+async function retryPendingRecovery(force = false) {
+  if (recoveryRetryTimer) return;
+  let statusAtSchedule;
+  try {
+    statusAtSchedule = await getSyncMaintenanceStatus();
+  } catch (err) {
+    console.error('Failed to read shared maintenance state before scheduling recovery:', err);
+    return;
+  }
+  if (!force && !statusAtSchedule.active) return;
+
+  recoveryRetryTimer = setTimeout(() => {
+    recoveryRetryTimer = null;
+    void (async () => {
+      try {
+        const statusNow = await getSyncMaintenanceStatus();
+        if (statusNow.completedAt !== statusAtSchedule.completedAt) return;
+        if (!force && !statusNow.active) return;
+        schedulePendingRecovery();
+      } catch (err) {
+        console.error('Failed to check shared maintenance state before retrying recovery:', err);
+        void retryPendingRecovery(true);
+      }
+    })();
+  }, nodeConnectionMonitor.intervalMs);
+  recoveryRetryTimer.unref?.();
+}
+
+function schedulePendingRecovery({ nodeId, recovered } = {}) {
+  if (recovered === false) return;
+  if (recoveryRetryTimer) {
+    clearTimeout(recoveryRetryTimer);
+    recoveryRetryTimer = null;
+  }
+
+  void recoverPendingTransactions()
+    .then(async (result) => {
+      if (result === null) {
+        await retryPendingRecovery();
+        return;
+      }
+      if (typeof result === 'object' && result.busy) {
+        await retryPendingRecovery(true);
+        return;
+      }
+      if (result > 0) {
+        const trigger = nodeId ? ` after Node ${nodeId} recovered` : ' during a recovery retry';
+        console.info(`Automatically replayed ${result} pending transaction(s)${trigger}.`);
+      }
+    })
+    .catch(async (err) => {
+      console.error('Automatic pending transaction recovery failed:', err);
+      await retryPendingRecovery(true);
     });
+}
+
+nodeConnectionMonitor.onNodeOnline(schedulePendingRecovery);
+router.getMaintenanceStatus = getSyncMaintenanceStatus;
+router.sharedMaintenanceMiddleware = sharedMaintenanceMiddleware;
+
+router.post('/nodes/recover', async (req, res) => {
+  try {
+    const replayedCount = await recoverPendingTransactions();
+    if (replayedCount === null) {
+      await retryPendingRecovery();
+      return res.status(503).json({ error: 'All database nodes must be online to finish synchronization.' });
+    }
+    if (typeof replayedCount === 'object' && replayedCount.busy) {
+      return res.status(409).json({
+        error: 'Another application instance is already handling synchronization.',
+        maintenance: true
+      });
+    }
     res.json({ replayedCount });
   } catch (err) {
     console.error('POST /api/nodes/recover error:', err);
