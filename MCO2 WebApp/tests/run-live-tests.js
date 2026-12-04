@@ -8,17 +8,20 @@
  * reading the three MySQL databases DIRECTLY (SQL), so a test cannot "pass"
  * just because the app says so.
  *
- * Put this file in:   MCO2 WebApp/tests/run-live-tests.js
- * Run it from:        MCO2 WebApp/        (so mysql2 is found in node_modules)
+ * Put this file in:   MCO2 WebApp/            (next to app.js; tests/ also works)
+ * Run it from:        MCO2 WebApp/            (so mysql2 is found in node_modules)
  *
  *   cd "/root/Distributed-Database-Project/MCO2 WebApp"
  *   set -a; . /etc/mco2.env; set +a
- *   node tests/run-live-tests.js
+ *   node run-live-tests.js
  *
- * Design under test: strict master-slave. Every write runs on Node 1 (master)
- * and is then copied to the branch that owns the customer. Writes are rejected
- * while Node 1 is down; reads fail over to the branches. Changes are logged in
- * the trans_logs table (PENDING until the branch has the copy, then COMPLETE).
+ * Design under test: master Node 1 with branch failover.
+ *   - Node 1 up:   every write runs on Node 1 and is copied to the owning branch.
+ *   - Node 1 down: the owning branch accepts the write, logs it PENDING with the time
+ *                  Node 1 went down (primary_down_at), and tells the user it is queued.
+ *   - A node that comes back is detected by the apps (health check every ~5 s); the
+ *     system enters maintenance (writes blocked), replays the queued writes, and
+ *     leaves maintenance by itself. The apps share this state through Redis.
  *
  * Cases (each run REPEATS times, default 3):
  *   Concurrency  C1 concurrent reads         x 4 isolation levels
@@ -31,10 +34,12 @@
  *                R3 write submitted on Node 1's site -> Node 2
  *                R4 create a payment on a branch site (Node 1 assigns the id)
  *                R5 delete a payment from another branch site
- *   Failure      F1 master Node 1 down: write rejected, reads still served
- *                F2 Node 1 back: writes accepted again, cluster consistent
- *                F3 branch down while Node 1 writes: change queued as PENDING
- *                F4 branch back: queued change replayed once, log COMPLETE
+ *   Failure      F1 spec case 1: copy Node 2 -> Node 1 fails (Node 1 down); write queued at the branch
+ *                F5 a NEW payment created on the branch while Node 1 is down is queued too
+ *                F2 spec case 2: Node 1 comes back and catches up (update replayed once)
+ *                F6 the queued new payment reaches Node 1 with the same id
+ *                F3 spec case 3: copy Node 1 -> branch fails (branch down); write queued on Node 1
+ *                F4 spec case 4: the branch comes back and catches up (replayed once)
  *                (F3/F4 alternate between Node 3 and Node 2 on successive runs)
  *
  * Environment (all optional except the DB password):
@@ -49,7 +54,7 @@
  *   FORCE=1            continue even if the pre-flight check fails
  *   OUT_DIR=test-results
  *
- *   node tests/run-live-tests.js --cleanup    remove leftover test rows only
+ *   node run-live-tests.js --cleanup    remove leftover test rows only
  *
  * Test rows are created with the marker date 2099-12-31 23:59:59 and customer
  * ids 4 (Node 2 range) and 600 (Node 3 range). They are removed at the end.
@@ -105,7 +110,19 @@ const pools = { 1: mysql.createPool(dbConfig(1)), 2: mysql.createPool(dbConfig(2
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isConnErr = (e) => ['ECONNREFUSED', 'ETIMEDOUT', 'PROTOCOL_CONNECTION_LOST', 'ECONNRESET', 'EHOSTUNREACH', 'ENOTFOUND'].includes(e && e.code);
 
-async function http(method, node, urlPath, body) {
+async function http(method, node, urlPath, body, retry503 = true) {
+  const first = await httpOnce(method, node, urlPath, body);
+  if (!retry503 || method === 'GET' || first.status !== 503) return first;
+  // The system is in maintenance (a sync is running) or Redis is briefly unavailable: wait and retry.
+  let last = first;
+  for (let i = 0; i < 12 && last.status === 503; i++) {
+    await sleep(2500);
+    last = await httpOnce(method, node, urlPath, body);
+  }
+  return last;
+}
+
+async function httpOnce(method, node, urlPath, body) {
   const started = Date.now();
   try {
     const res = await fetch(`${APP[node]}${urlPath}`, {
@@ -211,22 +228,80 @@ async function removeTestRows() {
 }
 
 async function allNodesOnline() {
-  for (const app of [1, 2, 3]) for (const node of [1, 2, 3]) await http('POST', app, `/api/nodes/${node}/toggle`, { online: true });
+  for (const app of [1, 2, 3]) for (const node of [1, 2, 3]) await http('POST', app, `/api/nodes/${node}/toggle`, { online: true }, false);
+}
+
+async function statusOf(appIdx) {
+  const r = await http('GET', appIdx, '/api/status', undefined, false);
+  return r.ok ? r.body : null;
+}
+
+async function waitNodeState(appIdx, nodeId, online, ms = 40000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    const s = await statusOf(appIdx);
+    if (s && s.nodes && s.nodes[nodeId] && s.nodes[nodeId].online === online) return true;
+    await sleep(1000);
+  }
+  return false;
+}
+
+// Wait until the sync has finished: not in maintenance, nothing pending, every node online.
+async function waitRecovered(appIdx, ms = 90000) {
+  const t0 = Date.now();
+  let nudged = false;
+  let s = null;
+  while (Date.now() - t0 < ms) {
+    s = await statusOf(appIdx);
+    const allUp = s && s.nodes && [1, 2, 3].every((n) => s.nodes[n].online);
+    if (s && allUp && s.maintenance && s.maintenance.active === false && s.pendingTotal === 0) {
+      return { ok: true, seconds: Math.round((Date.now() - t0) / 100) / 10, status: s };
+    }
+    if (!nudged && Date.now() - t0 > 30000 && s && allUp && s.maintenance && !s.maintenance.active && s.pendingTotal > 0) {
+      nudged = true;
+      await http('POST', appIdx, '/api/nodes/recover', undefined, false);
+    }
+    await sleep(1000);
+  }
+  return { ok: false, seconds: Math.round((Date.now() - t0) / 100) / 10, status: s };
 }
 
 async function takeDown(appIdx, nodeId) {
   if (OUTAGE_MODE === 'manual') {
     await ask(`On server${nodeId - 1} (Node ${nodeId}) run:  systemctl stop mysql`);
+    if (!(await waitNodeState(appIdx, nodeId, false))) throw new Error(`the app never reported Node ${nodeId} as offline`);
   } else {
-    await http('POST', appIdx, `/api/nodes/${nodeId}/toggle`, { online: false });
+    await http('POST', appIdx, `/api/nodes/${nodeId}/toggle`, { online: false }, false);
+    await waitNodeState(appIdx, nodeId, false, 10000);
   }
 }
 async function bringUp(appIdx, nodeId) {
   if (OUTAGE_MODE === 'manual') {
     await ask(`On server${nodeId - 1} (Node ${nodeId}) run:  systemctl start mysql`);
-    await sleep(3000);
+    if (!(await waitNodeState(appIdx, nodeId, true, 60000))) throw new Error(`the app never reported Node ${nodeId} as online again`);
   } else {
-    await http('POST', appIdx, `/api/nodes/${nodeId}/toggle`, { online: true });
+    await http('POST', appIdx, `/api/nodes/${nodeId}/toggle`, { online: true }, false);
+  }
+}
+
+async function branchLog(node, id) {
+  try {
+    const [rows] = await pools[node].query(
+      'SELECT replication_status AS status, primary_down_at AS downAt FROM trans_logs WHERE affected_payment = ? ORDER BY log_id DESC LIMIT 1', [id]);
+    return rows.length ? { status: rows[0].status, downAt: rows[0].downAt } : { status: 'none', downAt: null };
+  } catch (e) {
+    if (isConnErr(e)) return { status: 'UNREACHABLE', downAt: null };
+    throw e;
+  }
+}
+
+async function rowOn(node, id) {
+  try {
+    const [rows] = await pools[node].query('SELECT customer_id, payment_date FROM payments WHERE payment_id = ?', [id]);
+    return rows.length ? rows[0] : null;
+  } catch (e) {
+    if (isConnErr(e)) return 'UNREACHABLE';
+    throw e;
   }
 }
 
@@ -243,6 +318,7 @@ async function preflight() {
     if (s.hostNode !== i) problems.push(`App ${i} reports hostNode=${s.hostNode} (expected ${i}); check NODE_ID in /etc/mco2.env`);
     for (const n of [1, 2, 3]) if (!s.nodes[n].online) problems.push(`App ${i} sees Node ${n} offline`);
     if (s.pendingTotal !== 0) problems.push(`App ${i} sees ${s.pendingTotal} pending replication entries`);
+    if (s.maintenance && s.maintenance.active) problems.push(`App ${i} reports maintenance mode (a sync is running); wait for it to finish`);
   }
   for (const n of [1, 2, 3]) {
     try {
@@ -443,52 +519,89 @@ async function failureTests(P2, P3) {
   console.log(`\n=== Failure and recovery (outage mode: ${OUTAGE_MODE}) ===`);
 
   for (let run = 1; run <= REPEATS; run++) {
-    // ---------- F1 / F2 : master Node 1 down, then back
+    // =========== Node 1 (master) down: spec failure cases 1 and 2 ===========
     await allNodesOnline();
+    await waitRecovered(2);
     await resetAmount(P2, 2);
     const X = (40 + run + 0.44).toFixed(2);
+    let queuedUpdate = false;
+    let newId = null;
 
-    await runCase('F1', run, 'Master Node 1 is down: a write submitted on Node 2 is rejected, reads are still served',
-      `Node 1 down; PUT /api/payments/${P2} amount ${X} and GET /api/payments on server1`, async () => {
+    await runCase('F1', run, 'Replication from Node 2 to central Node 1 fails (Node 1 down): the branch accepts the write and queues it',
+      `Node 1 down; PUT /api/payments/${P2} amount ${X} via server1`, async () => {
         await takeDown(2, 1);
         const w = await http('PUT', 2, `/api/payments/${P2}`, { amount: Number(X) });
-        const rd = await http('GET', 2, '/api/payments?limit=5');
         const s = await snap(P2);
-        const rejected = !w.ok && /offline/i.test(JSON.stringify(w.body));
+        const bl = await branchLog(2, P2);
+        const b = w.body || {};
+        queuedUpdate = w.ok && b.queuedFor === 1;
         const node1ok = s[1] === BASE_AMOUNT || s[1] === 'UNREACHABLE';
-        const served = rd.ok && rd.body && Array.isArray(rd.body.data) && rd.body.data.length > 0;
-        const pass = rejected && s[2] === BASE_AMOUNT && node1ok && served;
+        const pass = w.ok && b.executedOn === 2 && b.queuedFor === 1 && !b.replicatedTo && !!b.primaryDownAt &&
+          s[2] === X && node1ok && bl.status === 'PENDING' && !!bl.downAt;
         return {
-          expected: 'Write rejected with a clear "offline" error, no node changed; the read is still answered from the branches',
-          actual: `write HTTP ${w.status} (${(w.body && w.body.error) || 'no error'}); read HTTP ${rd.status} with ${served ? rd.body.data.length : 0} rows; ${fmtSnap(s)}`,
+          expected: `Write commits on Node 2 (${X}), is NOT on Node 1, the branch log entry is PENDING with the time Node 1 went down; the user gets a success response`,
+          actual: `HTTP ${w.status}; executedOn=${b.executedOn}; queuedFor=${b.queuedFor}; primaryDownAt=${b.primaryDownAt ? 'set' : 'none'}; ${fmtSnap(s)}; branch log=${bl.status}`,
           pass, remarks: `duration=${w.ms}ms`
         };
       });
 
-    await runCase('F2', run, 'Master Node 1 comes back online: writes are accepted again and the cluster is consistent',
-      `Node 1 back up; PUT /api/payments/${P2} amount ${X} via server1`, async () => {
-        await bringUp(2, 1);
-        const w = await http('PUT', 2, `/api/payments/${P2}`, { amount: Number(X) });
-        const s = await snap(P2);
-        const st = await http('GET', 2, '/api/status');
-        const b = w.body || {};
-        const pass = w.ok && b.executedOn === 1 && b.replicatedTo === 2 && s[1] === X && s[2] === X &&
-          st.body && st.body.consistent === true && st.body.pendingTotal === 0;
+    await runCase('F5', run, 'A NEW payment created on a branch while Node 1 is down is accepted and queued',
+      `Node 1 still down; POST /api/payments (customer ${CUST_NODE2}) via server1`, async () => {
+        const r = await http('POST', 2, '/api/payments', { customer_id: CUST_NODE2, amount: Number(BASE_AMOUNT), payment_date: MARK, staff_id: 1 });
+        const b = r.body || {};
+        newId = b.record && b.record.payment_id;
+        const s = newId ? await snap(newId) : { 1: '?', 2: '?', 3: '?' };
+        const bl = newId ? await branchLog(2, newId) : { status: 'none' };
+        const node1ok = s[1] === 'none' || s[1] === 'UNREACHABLE';
+        const pass = r.status === 201 && !!newId && b.executedOn === 2 && b.queuedFor === 1 && s[2] === BASE_AMOUNT && node1ok && s[3] === 'none' && bl.status === 'PENDING';
         return {
-          expected: `Write accepted on Node 1 and copied to Node 2 (${X} on both), consistent=true, pending=0`,
-          actual: `HTTP ${w.status}; executedOn=${b.executedOn}; replicatedTo=${b.replicatedTo}; ${fmtSnap(s)}; consistent=${st.body && st.body.consistent}; pending=${st.body && st.body.pendingTotal}`,
-          pass, remarks: 'Strict master-slave: no write can be missed by Node 1, because writes are rejected while it is down'
+          expected: 'Created on Node 2 with its own new id, not on Node 1 yet, log entry PENDING',
+          actual: `HTTP ${r.status}; id=${newId}; executedOn=${b.executedOn}; queuedFor=${b.queuedFor}; ${fmtSnap(s)}; branch log=${bl.status}`,
+          pass, remarks: `duration=${r.ms}ms`
         };
       });
 
-    // ---------- F3 / F4 : a branch is down while Node 1 writes, then comes back
+    await runCase('F2', run, 'Central Node 1 comes back online and catches up on the missed write',
+      `Node 1 back up; wait for the automatic sync; POST /api/nodes/recover again`, async () => {
+        await bringUp(2, 1);
+        const rec = await waitRecovered(2);
+        const again = await http('POST', 2, '/api/nodes/recover', undefined, false);
+        const s = await snap(P2);
+        const bl = await branchLog(2, P2);
+        const st = rec.status || {};
+        const pass = queuedUpdate && rec.ok && s[1] === X && s[2] === X && bl.status === 'COMPLETE' &&
+          again.ok && again.body && again.body.replayedCount === 0 && st.consistent === true && st.pendingTotal === 0;
+        return {
+          expected: `Missed write replayed on Node 1 exactly once (${X} on Node 1 and Node 2), branch log COMPLETE, a second recovery replays 0, consistent, pending 0`,
+          actual: `sync finished=${rec.ok} in ${rec.seconds}s; ${fmtSnap(s)}; branch log=${bl.status}; second replay=${again.body && again.body.replayedCount}; consistent=${st.consistent}; pending=${st.pendingTotal}`,
+          pass, remarks: queuedUpdate ? `sync time=${rec.seconds}s` : 'F1 did not queue a write, so there was nothing to recover'
+        };
+      });
+
+    await runCase('F6', run, 'The payment created during the outage reaches Node 1 with the same id',
+      `Node 1 is back; check the row created in F5`, async () => {
+        if (!newId) throw new Error('F5 did not create a payment');
+        const s = await snap(newId);
+        const r1 = await rowOn(1, newId);
+        const r2 = await rowOn(2, newId);
+        const same = r1 && r1 !== 'UNREACHABLE' && r2 && r2 !== 'UNREACHABLE' && Number(r1.customer_id) === CUST_NODE2 && String(r1.payment_date) === MARK;
+        const pass = s[1] === BASE_AMOUNT && s[2] === BASE_AMOUNT && s[3] === 'none' && !!same;
+        return {
+          expected: 'Same payment_id exists on Node 1 and Node 2 with the same customer and marker date (not overwriting any other payment)',
+          actual: `id=${newId}; ${fmtSnap(s)}; node1 row customer=${r1 && r1.customer_id}, date=${r1 && r1.payment_date}`,
+          pass, remarks: ''
+        };
+      });
+
+    // =========== a branch down while Node 1 writes: spec failure cases 3 and 4 ===========
     const br = run % 2 === 0 ? { node: 2, id: P2 } : { node: 3, id: P3 };
     await allNodesOnline();
+    await waitRecovered(1);
     await resetAmount(br.id, br.node);
     const Y = (50 + run + 0.55).toFixed(2);
     let queued = false;
 
-    await runCase('F3', run, `Replication from master Node 1 to Node ${br.node} fails (Node ${br.node} down); change is queued as PENDING`,
+    await runCase('F3', run, `Replication from central Node 1 to Node ${br.node} fails (Node ${br.node} down); change is queued as PENDING`,
       `Node ${br.node} down; PUT /api/payments/${br.id} amount ${Y} via server0`, async () => {
         await takeDown(1, br.node);
         const w = await http('PUT', 1, `/api/payments/${br.id}`, { amount: Number(Y) });
@@ -506,19 +619,19 @@ async function failureTests(P2, P3) {
       });
 
     await runCase('F4', run, `Node ${br.node} comes back online and catches up on the missed write`,
-      `Node ${br.node} back up; POST /api/nodes/recover via server0 (twice)`, async () => {
+      `Node ${br.node} back up; wait for the automatic sync; POST /api/nodes/recover again`, async () => {
         await bringUp(1, br.node);
-        const rec = await http('POST', 1, '/api/nodes/recover');
-        const rec2 = await http('POST', 1, '/api/nodes/recover');
+        const rec = await waitRecovered(1);
+        const again = await http('POST', 1, '/api/nodes/recover', undefined, false);
         const s = await snap(br.id);
         const st = await logStatus(br.id);
-        const status = await http('GET', 1, '/api/status');
-        const pass = queued && rec.ok && rec.body.replayedCount >= 1 && rec2.body && rec2.body.replayedCount === 0 &&
-          s[1] === Y && s[br.node] === Y && st === 'COMPLETE' && status.body && status.body.pendingTotal === 0 && status.body.consistent === true;
+        const sv = rec.status || {};
+        const pass = queued && rec.ok && s[1] === Y && s[br.node] === Y && st === 'COMPLETE' &&
+          again.ok && again.body && again.body.replayedCount === 0 && sv.pendingTotal === 0 && sv.consistent === true;
         return {
-          expected: `Missed write replayed exactly once: ${Y} on Node 1 and Node ${br.node}, trans_logs COMPLETE, second recovery replays 0, pending = 0`,
-          actual: `replayed=${rec.body && rec.body.replayedCount}; second replay=${rec2.body && rec2.body.replayedCount}; ${fmtSnap(s)}; trans_logs status=${st}; pending=${status.body && status.body.pendingTotal}`,
-          pass, remarks: queued ? '' : 'F3 did not queue a write, so there was nothing to recover'
+          expected: `Missed write replayed exactly once: ${Y} on Node 1 and Node ${br.node}, trans_logs COMPLETE, a second recovery replays 0, pending = 0`,
+          actual: `sync finished=${rec.ok} in ${rec.seconds}s; ${fmtSnap(s)}; trans_logs status=${st}; second replay=${again.body && again.body.replayedCount}; pending=${sv.pendingTotal}`,
+          pass, remarks: queued ? `sync time=${rec.seconds}s` : 'F3 did not queue a write, so there was nothing to recover'
         };
       });
   }
@@ -589,7 +702,7 @@ async function main() {
   } finally {
     console.log('\n=== Cleanup ===');
     await allNodesOnline();
-    await http('POST', 1, '/api/nodes/recover');
+    await waitRecovered(1, 60000);
     console.log('Removed test rows:', await removeTestRows());
     const now = {};
     for (const n of [1, 2, 3]) { const [[c]] = await pools[n].query('SELECT COUNT(*) AS c FROM payments'); now[n] = Number(c.c); }
