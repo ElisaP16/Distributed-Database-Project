@@ -62,13 +62,6 @@
 
     recoverAll() {
       return req('/api/nodes/recover', { method: 'POST' });
-    },
-
-    simulateConcurrency(payload) {
-      return req('/api/simulate/concurrency', {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      });
     }
   };
 })(window);
