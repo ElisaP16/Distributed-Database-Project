@@ -12,9 +12,33 @@ const requestLeaseMs = 30000;
 const requestRefreshMs = 10000;
 const recoveryLeaseMs = 60000;
 const recoveryRefreshMs = 15000;
+const redisOpTimeoutMs = Number(process.env.REDIS_OP_TIMEOUT_MS || 1500);
 
-const client = createClient(process.env.REDIS_URL ? { url: process.env.REDIS_URL } : {});
-client.on('error', (error) => console.error('Redis coordinator error:', error));
+// Local fallback state used when Redis is unavailable (e.g., if Redis was hosted on a downed VM)
+const defaultMaintenance = () => ({
+  active: false,
+  message: null,
+  startedAt: null,
+  completedAt: null,
+  error: null
+});
+let localMaintenance = defaultMaintenance();
+const localSimulatedNodes = new Map();
+let localActiveRequests = 0;
+let localRecoveryLockToken = null;
+
+const client = createClient(
+  process.env.REDIS_URL
+    ? {
+        url: process.env.REDIS_URL,
+        socket: {
+          connectTimeout: 3000,
+          reconnectStrategy: (retries) => Math.min(retries * 500, 5000)
+        }
+      }
+    : {}
+);
+client.on('error', (error) => console.error('Redis coordinator error:', error.message || error));
 
 const ADMIT_REQUEST_SCRIPT = `
   local rawStatus = redis.call('GET', KEYS[1])
@@ -51,11 +75,32 @@ const RELEASE_RECOVERY_LOCK_SCRIPT = `
   return redis.call('DEL', KEYS[1])
 `;
 
+function withTimeout(promise, ms = redisOpTimeoutMs) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Redis operation timed out')), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+function isRedisReady() {
+  return Boolean(process.env.REDIS_URL && client.isReady);
+}
+
 async function connect() {
   if (!process.env.REDIS_URL) {
-    throw new Error('REDIS_URL is required for shared application coordination.');
+    console.warn('REDIS_URL not set; running with local in-memory coordinator.');
+    return;
   }
-  if (!client.isOpen) await client.connect();
+  if (!client.isOpen) {
+    try {
+      await withTimeout(client.connect(), 4000);
+    } catch (err) {
+      console.warn('Redis unavailable at startup; falling back to local coordination until Redis reconnects:', err.message);
+    }
+  }
 }
 
 async function close() {
@@ -63,112 +108,191 @@ async function close() {
 }
 
 async function getMaintenanceStatus() {
-  const rawStatus = await client.get(maintenanceKey);
-  if (!rawStatus) {
-    return {
-      active: false,
-      message: null,
-      startedAt: null,
-      completedAt: null,
-      error: null
-    };
+  if (isRedisReady()) {
+    try {
+      const rawStatus = await withTimeout(client.get(maintenanceKey));
+      if (!rawStatus) return defaultMaintenance();
+      return JSON.parse(rawStatus);
+    } catch {
+      // Fall through to local state
+    }
   }
-  return JSON.parse(rawStatus);
+  return { ...localMaintenance };
 }
 
 async function setMaintenanceStatus(status) {
-  await client.set(maintenanceKey, JSON.stringify(status));
+  localMaintenance = { ...status };
+  if (isRedisReady()) {
+    try {
+      await withTimeout(client.set(maintenanceKey, JSON.stringify(status)));
+    } catch {
+      // Local state already updated
+    }
+  }
 }
 
 async function getSimulatedNodeDownAt(nodeId) {
-  return client.hGet(simulatedNodesKey, String(nodeId));
+  const key = String(nodeId);
+  if (isRedisReady()) {
+    try {
+      return await withTimeout(client.hGet(simulatedNodesKey, key));
+    } catch {
+      // Fall through to local state
+    }
+  }
+  return localSimulatedNodes.get(key) || null;
 }
 
 async function setSimulatedNodeDownAt(nodeId, downAt) {
+  const key = String(nodeId);
   if (downAt) {
-    await client.hSetNX(simulatedNodesKey, String(nodeId), downAt);
+    if (!localSimulatedNodes.has(key)) localSimulatedNodes.set(key, downAt);
   } else {
-    await client.hDel(simulatedNodesKey, String(nodeId));
+    localSimulatedNodes.delete(key);
+  }
+
+  if (isRedisReady()) {
+    try {
+      if (downAt) {
+        await withTimeout(client.hSetNX(simulatedNodesKey, key, downAt));
+      } else {
+        await withTimeout(client.hDel(simulatedNodesKey, key));
+      }
+    } catch {
+      // Local state already updated
+    }
   }
 }
 
 async function acquireProtectedRequest() {
-  const requestId = randomBytes(16).toString('hex');
-  const admitted = await client.eval(ADMIT_REQUEST_SCRIPT, {
-    keys: [maintenanceKey, activeRequestsKey],
-    arguments: [String(Date.now()), requestId, String(requestLeaseMs)]
-  });
-  if (Number(admitted) !== 1) return null;
+  if (isRedisReady()) {
+    try {
+      const requestId = randomBytes(16).toString('hex');
+      const admitted = await withTimeout(
+        client.eval(ADMIT_REQUEST_SCRIPT, {
+          keys: [maintenanceKey, activeRequestsKey],
+          arguments: [String(Date.now()), requestId, String(requestLeaseMs)]
+        })
+      );
+      if (Number(admitted) !== 1) return null;
 
+      let released = false;
+      const refreshTimer = setInterval(() => {
+        if (!isRedisReady()) return;
+        void withTimeout(
+          client.eval(REFRESH_REQUEST_SCRIPT, {
+            keys: [activeRequestsKey],
+            arguments: [requestId, String(Date.now()), String(requestLeaseMs)]
+          })
+        ).catch(() => {});
+      }, requestRefreshMs);
+      refreshTimer.unref?.();
+
+      return async () => {
+        if (released) return;
+        released = true;
+        clearInterval(refreshTimer);
+        if (isRedisReady()) {
+          await withTimeout(client.zRem(activeRequestsKey, requestId)).catch(() => {});
+        }
+      };
+    } catch {
+      // Redis failed mid-call; degrade cleanly to local admission below
+    }
+  }
+
+  if (localMaintenance.active) return null;
+  localActiveRequests += 1;
   let released = false;
-  const refreshTimer = setInterval(() => {
-    void client.eval(REFRESH_REQUEST_SCRIPT, {
-      keys: [activeRequestsKey],
-      arguments: [requestId, String(Date.now()), String(requestLeaseMs)]
-    }).then((refreshed) => {
-      if (!released && Number(refreshed) !== 1) {
-        console.error('Shared request lease expired before the request completed.');
-      }
-    }).catch((error) => {
-      console.error('Failed to refresh shared request lease:', error);
-    });
-  }, requestRefreshMs);
-  refreshTimer.unref?.();
-
   return async () => {
     if (released) return;
     released = true;
-    clearInterval(refreshTimer);
-    await client.zRem(activeRequestsKey, requestId);
+    localActiveRequests = Math.max(0, localActiveRequests - 1);
   };
 }
 
 async function getActiveRequestCount() {
-  const count = await client.eval(ACTIVE_REQUEST_COUNT_SCRIPT, {
-    keys: [activeRequestsKey],
-    arguments: [String(Date.now())]
-  });
-  return Number(count);
+  if (isRedisReady()) {
+    try {
+      const count = await withTimeout(
+        client.eval(ACTIVE_REQUEST_COUNT_SCRIPT, {
+          keys: [activeRequestsKey],
+          arguments: [String(Date.now())]
+        })
+      );
+      return Number(count);
+    } catch {
+      // Fall through to local count
+    }
+  }
+  return localActiveRequests;
 }
 
 async function acquireRecoveryLock() {
-  const token = randomBytes(24).toString('hex');
-  const acquired = await client.set(recoveryLockKey, token, {
-    NX: true,
-    PX: recoveryLeaseMs
-  });
-  if (!acquired) return null;
+  if (isRedisReady()) {
+    try {
+      const token = randomBytes(24).toString('hex');
+      const acquired = await withTimeout(
+        client.set(recoveryLockKey, token, {
+          NX: true,
+          PX: recoveryLeaseMs
+        })
+      );
+      if (!acquired) return null;
 
-  let lost = false;
-  const refreshTimer = setInterval(() => {
-    void client.eval(RENEW_RECOVERY_LOCK_SCRIPT, {
-      keys: [recoveryLockKey],
-      arguments: [token, String(recoveryLeaseMs)]
-    }).then((renewed) => {
-      if (Number(renewed) !== 1) {
-        lost = true;
-        console.error('Recovery lock lease was lost.');
-      }
-    }).catch((error) => {
-      lost = true;
-      console.error('Failed to refresh recovery lock lease:', error);
-    });
-  }, recoveryRefreshMs);
-  refreshTimer.unref?.();
+      let lost = false;
+      const refreshTimer = setInterval(() => {
+        if (!isRedisReady()) return;
+        void withTimeout(
+          client.eval(RENEW_RECOVERY_LOCK_SCRIPT, {
+            keys: [recoveryLockKey],
+            arguments: [token, String(recoveryLeaseMs)]
+          })
+        ).then((renewed) => {
+          if (Number(renewed) !== 1) {
+            lost = true;
+            console.error('Recovery lock lease was lost.');
+          }
+        }).catch(() => {});
+      }, recoveryRefreshMs);
+      refreshTimer.unref?.();
 
+      return {
+        async assertOwned() {
+          if (!isRedisReady()) return;
+          if (lost || (await withTimeout(client.get(recoveryLockKey))) !== token) {
+            lost = true;
+            throw new Error('Recovery lock is no longer owned by this app instance.');
+          }
+        },
+        async release() {
+          clearInterval(refreshTimer);
+          if (isRedisReady()) {
+            await withTimeout(
+              client.eval(RELEASE_RECOVERY_LOCK_SCRIPT, {
+                keys: [recoveryLockKey],
+                arguments: [token]
+              })
+            ).catch(() => {});
+          }
+        }
+      };
+    } catch {
+      // Fall through to local lock
+    }
+  }
+
+  if (localRecoveryLockToken) return null;
+  const token = randomBytes(16).toString('hex');
+  localRecoveryLockToken = token;
   return {
     async assertOwned() {
-      if (lost || (await client.get(recoveryLockKey)) !== token) {
-        lost = true;
-        throw new Error('Recovery lock is no longer owned by this app instance.');
+      if (localRecoveryLockToken !== token) {
+        throw new Error('Local recovery lock is no longer owned.');
       }
     },
     async release() {
-      clearInterval(refreshTimer);
-      await client.eval(RELEASE_RECOVERY_LOCK_SCRIPT, {
-        keys: [recoveryLockKey],
-        arguments: [token]
-      });
+      if (localRecoveryLockToken === token) localRecoveryLockToken = null;
     }
   };
 }

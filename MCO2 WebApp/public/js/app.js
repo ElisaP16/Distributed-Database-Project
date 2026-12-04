@@ -238,8 +238,7 @@
   }
 
   async function refreshAll() {
-    const ok = await refreshStatus();
-    if (!ok) return;
+    await refreshStatus();
     if (state.maintenanceActive) return;
     await refreshPayments();
     await refreshReplicationLog();
