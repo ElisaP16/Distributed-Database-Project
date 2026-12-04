@@ -7,7 +7,7 @@
 -- row never has to move between nodes.
 -- Nodes 2 and 3 are filled FROM Node 1, so Node 2 + Node 3 always equals Node 1.
 -- Requires the original sakila database to be installed.
--- Safe to re-run: tables are dropped and reloaded each time.
+-- Re-running this script is destructive: payments and transaction logs are dropped and reloaded.
 
 -- ==================== SPLIT RULE ====================
 -- 485 is the median customer_id (about 50.1% / 49.9% split on 101,044 rows).
@@ -31,6 +31,24 @@ CREATE TABLE payments (
     KEY idx_customer (customer_id)
 ) ENGINE = InnoDB;
 
+DROP TABLE IF EXISTS trans_logs;
+CREATE TABLE trans_logs (
+    log_id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    affected_payment   INT NOT NULL,
+    operation          ENUM('INSERT', 'UPDATE', 'DELETE') NOT NULL,
+    old_data           JSON NOT NULL,
+    new_data           JSON NOT NULL,
+    time_of_trans      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    replication_status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+    primary_down_at    DATETIME(3) NULL,
+    source_node_id     TINYINT UNSIGNED NULL,
+    source_log_id      BIGINT UNSIGNED NULL,
+    PRIMARY KEY (log_id),
+    UNIQUE KEY uq_trans_logs_recovery_source (source_node_id, source_log_id),
+    KEY idx_trans_logs_pending (replication_status, operation, log_id),
+    KEY idx_trans_logs_outage (primary_down_at, replication_status, log_id)
+) ENGINE = InnoDB;
+
 INSERT INTO transactions_sakila.payments (payment_id, customer_id, amount, payment_date, staff_id)
 SELECT payment_id, customer_id, amount, payment_date, staff_id
 FROM sakila.payment;
@@ -47,6 +65,24 @@ CREATE TABLE payments (
     staff_id     INT           NOT NULL,
     PRIMARY KEY (payment_id),
     KEY idx_customer (customer_id)
+) ENGINE = InnoDB;
+
+DROP TABLE IF EXISTS trans_logs;
+CREATE TABLE trans_logs (
+    log_id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    affected_payment   INT NOT NULL,
+    operation          ENUM('INSERT', 'UPDATE', 'DELETE') NOT NULL,
+    old_data           JSON NOT NULL,
+    new_data           JSON NOT NULL,
+    time_of_trans      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    replication_status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+    primary_down_at    DATETIME(3) NULL,
+    source_node_id     TINYINT UNSIGNED NULL,
+    source_log_id      BIGINT UNSIGNED NULL,
+    PRIMARY KEY (log_id),
+    UNIQUE KEY uq_trans_logs_recovery_source (source_node_id, source_log_id),
+    KEY idx_trans_logs_pending (replication_status, operation, log_id),
+    KEY idx_trans_logs_outage (primary_down_at, replication_status, log_id)
 ) ENGINE = InnoDB;
 
 INSERT INTO transactions_sakila2.payments (payment_id, customer_id, amount, payment_date, staff_id)
@@ -68,6 +104,24 @@ CREATE TABLE payments (
     KEY idx_customer (customer_id)
 ) ENGINE = InnoDB;
 
+DROP TABLE IF EXISTS trans_logs;
+CREATE TABLE trans_logs (
+    log_id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    affected_payment   INT NOT NULL,
+    operation          ENUM('INSERT', 'UPDATE', 'DELETE') NOT NULL,
+    old_data           JSON NOT NULL,
+    new_data           JSON NOT NULL,
+    time_of_trans      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    replication_status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+    primary_down_at    DATETIME(3) NULL,
+    source_node_id     TINYINT UNSIGNED NULL,
+    source_log_id      BIGINT UNSIGNED NULL,
+    PRIMARY KEY (log_id),
+    UNIQUE KEY uq_trans_logs_recovery_source (source_node_id, source_log_id),
+    KEY idx_trans_logs_pending (replication_status, operation, log_id),
+    KEY idx_trans_logs_outage (primary_down_at, replication_status, log_id)
+) ENGINE = InnoDB;
+
 INSERT INTO transactions_sakila3.payments (payment_id, customer_id, amount, payment_date, staff_id)
 SELECT payment_id, customer_id, amount, payment_date, staff_id
 FROM transactions_sakila.payments
@@ -84,5 +138,10 @@ SELECT
     (SELECT COUNT(*) FROM transactions_sakila2.payments a
        JOIN transactions_sakila3.payments b ON a.payment_id = b.payment_id) AS overlap;
 
--- ==================== TO ADD LATER ====================
--- replication_log table (design pending, owner: Member 3)
+-- ==================== TRANSACTION LOG CHECK ====================
+-- Each node has its own trans_logs table for local writes and recovery replay.
+SELECT 'NODE 1' AS node_name, COUNT(*) AS log_table_rows FROM transactions_sakila.trans_logs
+UNION ALL
+SELECT 'NODE 2', COUNT(*) FROM transactions_sakila2.trans_logs
+UNION ALL
+SELECT 'NODE 3', COUNT(*) FROM transactions_sakila3.trans_logs;

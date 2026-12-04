@@ -4,7 +4,7 @@ const connectionPool = require('../config/connectionPool');
 const { shardForCustomer, formatDate, normalizePayment } = require('../services/payment_helpers');
 const { nodeConnectionMonitor } = require('../services/nodeConnectionMonitor');
 const sharedCoordinator = require('../services/sharedCoordinator');
-const HOST_NODE_ID = Number(process.env.NODE_ID) || 1;
+const HOST_NODE_ID = Number(String(process.env.NODE_ID || '1').replace(/^NODE/i, '')) || 1;
 
 const VALID_ISOLATIONS = new Set([
   'READ UNCOMMITTED',

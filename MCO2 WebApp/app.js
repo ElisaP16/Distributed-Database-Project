@@ -7,6 +7,10 @@ const port = process.env.PORT || 3000;
 const connectionPool = require('./config/connectionPool');
 const { nodeConnectionMonitor } = require('./services/nodeConnectionMonitor');
 const sharedCoordinator = require('./services/sharedCoordinator');
+const { HeartbeatMonitor } = require('./services/heartbeatMonitor');
+const { createMonitoringRouter } = require('./routes/monitoring_routes');
+
+const heartbeatMonitor = new HeartbeatMonitor();
 
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -15,6 +19,7 @@ app.use(cors({
 }));
 
 app.use(express.json());
+app.use('/api/monitoring', createMonitoringRouter(heartbeatMonitor));
 
 //ADD ROUTES BELOW
 
@@ -59,17 +64,22 @@ async function start() {
   connectionPool.init();
   await sharedCoordinator.connect();
   nodeConnectionMonitor.start();
+  heartbeatMonitor.start();
 
   const server = app.listen(port, () => {
     console.log(`Server running on http://localhost:${port}`);
   });
   server.on('close', () => {
     nodeConnectionMonitor.stop();
+    heartbeatMonitor.stop();
     void sharedCoordinator.close().catch((err) => {
       console.error('Failed to close Redis coordinator:', err);
     });
   });
 }
+
+process.once('SIGTERM', () => heartbeatMonitor.stop());
+process.once('SIGINT', () => heartbeatMonitor.stop());
 
 start().catch((err) => {
   console.error('Failed to start application:', err);
