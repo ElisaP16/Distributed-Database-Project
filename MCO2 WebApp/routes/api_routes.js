@@ -412,17 +412,22 @@ router.get('/status', async (req, res) => {
       statusMap[nodeId] = online;
       if (!online) continue;
 
-      const nodeCounts = await withTransaction(nodeId, async (conn) => {
-        const [[countRow]] = await conn.query('SELECT COUNT(*) AS cnt FROM payments');
-        const pendingQuery = nodeId === 1
-          ? "SELECT COUNT(*) AS cnt FROM trans_logs WHERE replication_status = 'PENDING'"
-          : `SELECT COUNT(*) AS cnt FROM trans_logs
-             WHERE replication_status = 'PENDING' AND primary_down_at IS NOT NULL`;
-        const [[pendingRow]] = await conn.query(pendingQuery);
-        return { count: Number(countRow.cnt), pending: Number(pendingRow.cnt) };
-      });
-      counts[nodeId] = nodeCounts.count;
-      pendingTotal += nodeCounts.pending;
+      try {
+        const nodeCounts = await withTransaction(nodeId, async (conn) => {
+          const [[countRow]] = await conn.query('SELECT COUNT(*) AS cnt FROM payments');
+          const pendingQuery = nodeId === 1
+            ? "SELECT COUNT(*) AS cnt FROM trans_logs WHERE replication_status = 'PENDING'"
+            : `SELECT COUNT(*) AS cnt FROM trans_logs
+               WHERE replication_status = 'PENDING' AND primary_down_at IS NOT NULL`;
+          const [[pendingRow]] = await conn.query(pendingQuery);
+          return { count: Number(countRow.cnt), pending: Number(pendingRow.cnt) };
+        });
+        counts[nodeId] = nodeCounts.count;
+        pendingTotal += nodeCounts.pending;
+      } catch (nodeErr) {
+        console.warn(`GET /api/status: Node ${nodeId} query failed:`, nodeErr.message);
+        statusMap[nodeId] = false;
+      }
     }
 
     const allUp = statusMap[1] && statusMap[2] && statusMap[3];
@@ -474,24 +479,28 @@ router.get('/payments', async (req, res) => {
 
     //Read from primary Node 1 if up, else fail over to Node 2 + Node 3
     if (await isNodeReachable(1)) {
-      const result = await withTransaction(1, async (conn) => {
-        const [[{ total }]] = await conn.query(
-          `SELECT COUNT(*) AS total FROM payments ${whereClause}`,
-          params
-        );
-        const totalPages = Math.max(1, Math.ceil(Number(total) / limit));
-        const page = Math.min(requestedPage, totalPages);
-        const offset = (page - 1) * limit;
-        const [rows] = await conn.query(
-          `SELECT payment_id, customer_id, amount, payment_date, staff_id
-           FROM payments ${whereClause}
-           ORDER BY payment_id ASC
-           LIMIT ? OFFSET ?`,
-          [...params, limit, offset]
-        );
-        return { data: rows.map(normalizePayment), total: Number(total), page, totalPages, limit };
-      });
-      return res.json(result);
+      try {
+        const result = await withTransaction(1, async (conn) => {
+          const [[{ total }]] = await conn.query(
+            `SELECT COUNT(*) AS total FROM payments ${whereClause}`,
+            params
+          );
+          const totalPages = Math.max(1, Math.ceil(Number(total) / limit));
+          const page = Math.min(requestedPage, totalPages);
+          const offset = (page - 1) * limit;
+          const [rows] = await conn.query(
+            `SELECT payment_id, customer_id, amount, payment_date, staff_id
+             FROM payments ${whereClause}
+             ORDER BY payment_id ASC
+             LIMIT ? OFFSET ?`,
+            [...params, limit, offset]
+          );
+          return { data: rows.map(normalizePayment), total: Number(total), page, totalPages, limit };
+        });
+        return res.json(result);
+      } catch (primaryErr) {
+        console.warn('GET /api/payments: Node 1 read failed, failing over to branches:', primaryErr.message);
+      }
     }
 
     const availableNodes = [];
