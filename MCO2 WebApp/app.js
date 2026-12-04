@@ -5,6 +5,8 @@ const path = require('path');
 const port = process.env.PORT || 3000;
 // const db = require('./config/db');
 const connectionPool = require('./config/connectionPool');
+const { nodeConnectionMonitor } = require('./services/nodeConnectionMonitor');
+const sharedCoordinator = require('./services/sharedCoordinator');
 
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -16,8 +18,9 @@ app.use(express.json());
 
 //ADD ROUTES BELOW
 
-var node1Routes = require('./routes/node_routes');
 var apiRoutes = require('./routes/api_routes');
+var node1Routes = require('./routes/node_routes');
+app.use('/api/node1', apiRoutes.sharedMaintenanceMiddleware);
 app.use('/api/node1', node1Routes);
 app.use('/api', apiRoutes);
 app.use('/api/payments', node1Routes);
@@ -48,12 +51,27 @@ app.post('/api/data', (req, res) => {
   res.status(201).json({ message: 'Data received', data });
 });
 
-connectionPool.init(); // Initialize the connection pool
-
 app.get("/", (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-app.listen(port, () => {
-  console.log(`Server running on http://localhost:${port}`);
+async function start() {
+  connectionPool.init();
+  await sharedCoordinator.connect();
+  nodeConnectionMonitor.start();
+
+  const server = app.listen(port, () => {
+    console.log(`Server running on http://localhost:${port}`);
+  });
+  server.on('close', () => {
+    nodeConnectionMonitor.stop();
+    void sharedCoordinator.close().catch((err) => {
+      console.error('Failed to close Redis coordinator:', err);
+    });
+  });
+}
+
+start().catch((err) => {
+  console.error('Failed to start application:', err);
+  process.exitCode = 1;
 });

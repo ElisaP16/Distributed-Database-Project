@@ -8,11 +8,20 @@
       ...options
     });
     const json = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(json.error || `Request failed (${res.status})`);
+    if (!res.ok) {
+      const error = new Error(json.error || `Request failed (${res.status})`);
+      error.status = res.status;
+      error.maintenance = Boolean(json.maintenance);
+      throw error;
+    }
     return json;
   }
 
   global.SakilaAPI = {
+    getMaintenance() {
+      return req('/api/maintenance');
+    },
+
     getStatus() {
       return req('/api/status');
     },

@@ -85,6 +85,16 @@ body {
   color: var(--text-muted);
 }
 
+.maintenance-banner {
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid #EBD29B;
+  border-radius: var(--radius);
+  color: var(--warn);
+  background: var(--warn-bg);
+  font-weight: 600;
+}
+
 .head-controls {
   display: flex;
   align-items: center;
