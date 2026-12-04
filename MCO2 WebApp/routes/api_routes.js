@@ -109,7 +109,7 @@ async function applyOpToNode(
   nodeId,
   operation,
   payment,
-  isolation = 'REPEATABLE READ',
+  isolation = 'READ COMMITTED',
   replicationStatus = null,
   primaryDownAt = null,
   recoverySource = null
@@ -304,7 +304,7 @@ async function executeDistributedWrite(operation, payment) {
       shardNode,
       operation,
       payment,
-      'REPEATABLE READ',
+      'READ COMMITTED',
       'PENDING',
       primaryDownAt
     );
@@ -318,14 +318,14 @@ async function executeDistributedWrite(operation, payment) {
     };
   }
 
-  const primaryResult = await applyOpToNode(1, operation, payment, 'REPEATABLE READ', 'PENDING');
+  const primaryResult = await applyOpToNode(1, operation, payment, 'READ COMMITTED', 'PENDING');
   const finalPayment = { ...payment, payment_id: primaryResult.paymentId };
   let replicatedTo = null;
   let queuedFor = null;
 
   if (await isNodeReachable(shardNode)) {
     try {
-      await applyOpToNode(shardNode, operation, finalPayment, 'REPEATABLE READ', 'DONE');
+      await applyOpToNode(shardNode, operation, finalPayment, 'READ COMMITTED', 'DONE');
       await markTransLogComplete(primaryResult.logId);
       replicatedTo = shardNode;
     } catch (repErr) {
@@ -618,7 +618,7 @@ router.delete('/payments/:id', async (req, res) => {
 router.post('/simulate/concurrency', async (req, res) => {
   const caseNum = Number(req.body.caseNum) || 1;
   const paymentId = Number(req.body.paymentId);
-  const isolation = VALID_ISOLATIONS.has(req.body.isolation) ? req.body.isolation : 'REPEATABLE READ';
+  const isolation = VALID_ISOLATIONS.has(req.body.isolation) ? req.body.isolation : 'READ COMMITTED';
   const delayMs = Math.min(5000, Math.max(100, Number(req.body.delayMs) || 600));
   const writeOp = req.body.writeOp === 'DELETE' ? 'DELETE' : 'UPDATE';
   const amountA = Number(Number(req.body.amountA ?? 19.99).toFixed(2));
@@ -960,7 +960,7 @@ async function performPendingRecovery(lock) {
             amount: paymentData.amount != null ? Number(paymentData.amount) : null,
             payment_date: paymentData.payment_date,
             staff_id: paymentData.staff_id != null ? Number(paymentData.staff_id) : null
-          }, 'REPEATABLE READ', 'DONE');
+          }, 'READ COMMITTED', 'DONE');
           await lock.assertOwned();
           await conn.query(
             "UPDATE trans_logs SET replication_status = 'COMPLETE' WHERE log_id = ?",
@@ -1026,7 +1026,7 @@ async function performPendingRecovery(lock) {
               amount: paymentData.amount != null ? Number(paymentData.amount) : null,
               payment_date: paymentData.payment_date,
               staff_id: paymentData.staff_id != null ? Number(paymentData.staff_id) : null
-            }, 'REPEATABLE READ', 'COMPLETE', null, {
+            }, 'READ COMMITTED', 'COMPLETE', null, {
               nodeId: sourceNode,
               logId: Number(entry.log_id),
               operation: entry.operation,
