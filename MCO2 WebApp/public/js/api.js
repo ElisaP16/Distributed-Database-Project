@@ -26,9 +26,10 @@
       return req('/api/status');
     },
 
-    getPayments({ search = '', staff = 'all', page = 1, limit = 100 } = {}) {
+    getPayments({ search = '', searchField = 'payment_id', staff = 'all', page = 1, limit = 100 } = {}) {
       const params = new URLSearchParams({
         search,
+        searchField,
         staff,
         page: String(page),
         limit: String(limit)

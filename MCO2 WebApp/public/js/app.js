@@ -4,6 +4,7 @@
   const state = {
     activeTab: 'payments',
     search: '',
+    searchField: 'payment_id',
     staff: 'all',
     page: 1,
     limit: 100,
@@ -144,6 +145,7 @@
     try {
       const res = await api.getPayments({
         search: state.search,
+        searchField: state.searchField,
         staff: state.staff,
         page: state.page,
         limit: state.limit
@@ -353,6 +355,16 @@
     // Search, filter, refresh, pagination
     $('searchInput').addEventListener('input', (e) => {
       state.search = e.target.value;
+      state.page = 1;
+      refreshPayments();
+    });
+
+    $('searchField').addEventListener('change', (e) => {
+      state.searchField = e.target.value;
+      $('searchInput').placeholder =
+        state.searchField === 'customer_id'
+          ? 'Search by exact Customer ID...'
+          : 'Search by exact Payment ID...';
       state.page = 1;
       refreshPayments();
     });

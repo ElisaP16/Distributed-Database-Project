@@ -458,6 +458,7 @@ router.get('/status', async (req, res) => {
 router.get('/payments', async (req, res) => {
   try {
     const search = String(req.query.search || '').trim();
+    const searchField = req.query.searchField === 'customer_id' ? 'customer_id' : 'payment_id';
     const staff = String(req.query.staff || 'all');
     const requestedPage = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 100));
@@ -467,7 +468,7 @@ router.get('/payments', async (req, res) => {
     if (search) {
       const cleaned = search.replace(/^#/, '');
       if (/^-?\d+$/.test(cleaned)) {
-        where.push('payment_id = ?');
+        where.push(`${searchField} = ?`);
         params.push(Number(cleaned));
       } else {
         where.push('1 = 0');
