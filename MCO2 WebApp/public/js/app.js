@@ -8,6 +8,7 @@
     staff: 'all',
     page: 1,
     limit: 100,
+    selectedConcCase: 1,
     cachedRows: [],
     maintenanceActive: false,
     lastSyncCompletedAt: null
@@ -99,7 +100,7 @@
       btn.classList.toggle('active', match);
       btn.setAttribute('aria-selected', String(match));
     });
-    ['payments', 'recovery'].forEach((t) => {
+    ['payments', 'concurrency', 'recovery'].forEach((t) => {
       const panel = $(`tab-${t}`);
       const match = t === tabName;
       panel.classList.toggle('active', match);
@@ -154,6 +155,10 @@
 
       state.page = res.page;
       state.cachedRows = res.data;
+
+      if (res.data.length && !$('concPaymentId').dataset.userEdited) {
+        $('concPaymentId').value = res.data[0].payment_id;
+      }
 
       if (!res.data.length) {
         tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding: 30px; color: var(--text-muted);">No matching records.</td></tr>`;
@@ -254,6 +259,53 @@
       }
     } catch (err) {
       console.error('Failed to check maintenance status:', err);
+    }
+  }
+
+  // Concurrency Runner
+  async function handleRunConcurrency() {
+    const btn = $('runConcurrencyBtn');
+    const badge = $('concResultBadge');
+    btn.disabled = true;
+    badge.className = 'status-badge pending';
+    badge.innerHTML = '<span class="dot"></span>Running';
+
+    try {
+      const res = await api.simulateConcurrency({
+        caseNum: state.selectedConcCase,
+        paymentId: Number($('concPaymentId').value),
+        isolation: $('concIsolation').value,
+        delayMs: Number($('concDelay').value),
+        writeOp: $('concWriteOp').value,
+        amountA: Number($('concAmountA').value),
+        amountB: Number($('concAmountB').value)
+      });
+
+      $('concFinalN1').textContent = res.finalState[1];
+      $('concFinalN2').textContent = res.finalState[2];
+      $('concFinalN3').textContent = res.finalState[3];
+
+      $('concTimeline').innerHTML = res.timeline
+        .map(
+          (step) => `
+            <div class="timeline-step">
+              <span class="mono muted">${step.time}</span>
+              <span class="tx-tag ${step.txClass === 'sys' ? 'sys' : ''}">${step.tx}</span>
+              <span>${step.detail}</span>
+            </div>
+          `
+        )
+        .join('');
+
+      badge.className = `status-badge ${res.consistent ? 'online' : 'offline'}`;
+      badge.innerHTML = `<span class="dot"></span>${res.consistent ? 'Consistent' : 'Conflict'}`;
+      await refreshAll();
+    } catch (err) {
+      badge.className = 'status-badge offline';
+      badge.innerHTML = '<span class="dot"></span>Error';
+      showToast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -452,6 +504,22 @@
         btn.disabled = false;
       }
     });
+
+    // Concurrency
+    $('concPaymentId').addEventListener('input', (e) => {
+      e.target.dataset.userEdited = '1';
+    });
+
+    document.querySelectorAll('#concurrencyCases .case-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#concurrencyCases .case-pill').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.selectedConcCase = Number(btn.dataset.case);
+        $('concAmountsRow').style.display = state.selectedConcCase === 1 ? 'none' : 'grid';
+      });
+    });
+    $('concAmountsRow').style.display = 'none';
+    $('runConcurrencyBtn').addEventListener('click', handleRunConcurrency);
 
     // Recovery
     $('triggerRecoveryBtn').addEventListener('click', async () => {

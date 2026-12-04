@@ -27,6 +27,7 @@
     <!-- Section Tabs -->
     <div class="detail-tabs" role="tablist">
       <button class="detail-tab active" data-tab="payments" role="tab" aria-selected="true" type="button">Payments</button>
+      <button class="detail-tab" data-tab="concurrency" role="tab" aria-selected="false" type="button">Concurrency</button>
       <button class="detail-tab" data-tab="recovery" role="tab" aria-selected="false" type="button">Recovery</button>
     </div>
 
@@ -87,7 +88,88 @@
     </section>
 
     <!-- ============================================================
-         TAB 2: RECOVERY & LOGS (STEP 4)
+         TAB 2: CONCURRENCY (STEP 3)
+    ============================================================ -->
+    <section id="tab-concurrency" class="tab-panel" hidden>
+      <div class="two-col">
+        <div class="panel-card pad">
+          <div class="case-pills" id="concurrencyCases">
+            <button class="case-pill active" data-case="1" type="button">Case 1 · Reads</button>
+            <button class="case-pill" data-case="2" type="button">Case 2 · Write + Read</button>
+            <button class="case-pill" data-case="3" type="button">Case 3 · Writes</button>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="concPaymentId">Payment ID</label>
+              <input id="concPaymentId" type="number" class="mono" value="1" />
+            </div>
+            <div class="field">
+              <label for="concIsolation">Isolation</label>
+              <select id="concIsolation">
+                <option value="READ COMMITTED" selected>READ COMMITTED</option>
+                <option value="REPEATABLE READ">REPEATABLE READ</option>
+                <option value="SERIALIZABLE">SERIALIZABLE</option>
+                <option value="READ UNCOMMITTED">READ UNCOMMITTED</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="concDelay">Delay (ms)</label>
+              <input id="concDelay" type="number" class="mono" value="600" min="100" max="5000" step="100" />
+            </div>
+            <div class="field">
+              <label for="concWriteOp">Write Op</label>
+              <select id="concWriteOp">
+                <option value="UPDATE">UPDATE</option>
+                <option value="DELETE">DELETE</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-grid" id="concAmountsRow">
+            <div class="field">
+              <label for="concAmountA">Tx A Amount</label>
+              <input id="concAmountA" type="number" step="0.01" class="mono" value="19.99" />
+            </div>
+            <div class="field">
+              <label for="concAmountB">Tx B Amount</label>
+              <input id="concAmountB" type="number" step="0.01" class="mono" value="24.50" />
+            </div>
+          </div>
+
+          <button id="runConcurrencyBtn" class="btn btn-primary btn-full" type="button">Run Simulation</button>
+        </div>
+
+        <div class="panel-card pad">
+          <div class="panel-head-inline">
+            <h3>Result</h3>
+            <span class="status-badge neutral" id="concResultBadge">Idle</span>
+          </div>
+
+          <div class="compare-strip">
+            <div class="compare-cell">
+              <span class="stat-label">Node 1</span>
+              <span class="mono" id="concFinalN1">—</span>
+            </div>
+            <div class="compare-cell">
+              <span class="stat-label">Node 2</span>
+              <span class="mono" id="concFinalN2">—</span>
+            </div>
+            <div class="compare-cell">
+              <span class="stat-label">Node 3</span>
+              <span class="mono" id="concFinalN3">—</span>
+            </div>
+          </div>
+
+          <div class="timeline" id="concTimeline">
+            <div class="empty-box">Run a case to inspect execution order.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         TAB 3: RECOVERY & LOGS (STEP 4)
     ============================================================ -->
     <section id="tab-recovery" class="tab-panel" hidden>
       <div class="recovery-bar">
